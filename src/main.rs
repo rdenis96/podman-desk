@@ -879,7 +879,10 @@ impl App {
                     }
                     if action(ui, t("Copy"), t("Copy to the clipboard"), Tone::Neutral) { ui.ctx().copy_text(v.text.clone()); }
                     ui.add(egui::TextEdit::singleline(&mut v.find).hint_text(t("Search…")).desired_width(180.0).margin(egui::Margin::symmetric(8, 5)));
+                    let needle = v.find.to_lowercase();
+                    if !needle.is_empty() { ui.label(RichText::new(match_label(v.text.lines().filter(|l| l.to_lowercase().contains(&needle)).count())).weak()); }
                 });
+                if v.logs_of.is_some() { ui.label(RichText::new(tf!("Only the last {n} lines are shown.", n = podman::LOG_TAIL)).weak().small()); }
                 let needle = v.find.to_lowercase();
                 let shown = if needle.is_empty() { v.text.clone() } else {
                     v.text.lines().filter(|l| l.to_lowercase().contains(&needle)).collect::<Vec<_>>().join("\n")
@@ -900,6 +903,9 @@ impl App {
     }
 }
 
+/// "1 match" / "3 matches" next to the log search box.
+fn match_label(n: usize) -> String { if n == 1 { t("1 match").into() } else { tf!("{n} matches", n = n) } }
+
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -909,4 +915,14 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
     eframe::run_native("Tender", options, Box::new(|cc| Ok(Box::new(App::new(cc)))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn match_counts_read_naturally() {
+        assert_eq!((match_label(0), match_label(1), match_label(3)), ("0 matches".into(), "1 match".into(), "3 matches".into()));
+    }
 }

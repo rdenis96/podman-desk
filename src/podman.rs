@@ -297,9 +297,12 @@ pub fn merge_logs(out: &str, err: &str) -> String {
     lines.join("\n")
 }
 
-/// Container logs, last 500 lines, stdout and stderr in the order they were written.
+/// How many trailing lines of a container's log are fetched.
+pub const LOG_TAIL: usize = 500;
+
+/// Container logs, the last `LOG_TAIL` lines, stdout and stderr in the order they were written.
 pub fn logs(id: &str) -> Result<String, String> {
-    let out = cmd().args(["logs", "--tail", "500", "-t", id]).output().map_err(|e| e.to_string())?;
+    let out = cmd().args(["logs", "--tail", &LOG_TAIL.to_string(), "-t", id]).output().map_err(|e| e.to_string())?;
     let t = merge_logs(&String::from_utf8_lossy(&out.stdout), &String::from_utf8_lossy(&out.stderr));
     if out.status.success() { Ok(t) } else { Err(t) }
 }
