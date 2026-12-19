@@ -427,7 +427,8 @@ mod tests {
 
     #[test]
     fn engine_from_path() {
-        assert_eq!(engine_of_path(r"C:\Program Files\Docker\docker.exe"), Some(Engine::Docker));
+        assert_eq!(engine_of_path("docker.exe"), Some(Engine::Docker));
+        assert_eq!(engine_of_path("/Applications/Docker.app/Contents/Resources/bin/docker"), Some(Engine::Docker));
         assert_eq!(engine_of_path("/usr/local/bin/nerdctl"), Some(Engine::Nerdctl));
         assert_eq!(engine_of_path("/opt/homebrew/bin/finch"), Some(Engine::Nerdctl));
         assert_eq!(engine_of_path("Podman.EXE"), Some(Engine::Podman));
