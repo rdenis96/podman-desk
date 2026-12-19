@@ -1,0 +1,37 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    permissions:
+      contents: write # only used to attach the zip to a release on tags
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --locked
+      - run: cargo build --release --locked
+      - name: Package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory dist | Out-Null
+          Copy-Item target/release/podman-desk.exe, install.ps1, README.md, LICENSE dist/
+          Compress-Archive dist/* podman-desk-windows.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: podman-desk-windows
+          path: podman-desk-windows.zip
+      - name: Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "${{ github.ref_name }}" podman-desk-windows.zip --generate-notes --title "${{ github.ref_name }}"
