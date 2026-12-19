@@ -144,7 +144,7 @@ fn wsl_distro(w: &[&str]) -> Option<String> {
 /// wsl.exe writes its own messages in UTF-16LE (any language); text from a process inside the distro is UTF-8.
 #[cfg(any(test, windows))]
 fn wsl_text(b: &[u8]) -> String {
-    let t = if b.len() % 2 == 0 && b.contains(&0) { String::from_utf16_lossy(&b.chunks(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect::<Vec<_>>()) } else { String::from_utf8_lossy(b).into_owned() };
+    let t = if b.len().is_multiple_of(2) && b.contains(&0) { String::from_utf16_lossy(&b.chunks(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect::<Vec<_>>()) } else { String::from_utf8_lossy(b).into_owned() };
     t.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}').to_string()
 }
 
