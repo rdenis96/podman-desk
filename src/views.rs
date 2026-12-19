@@ -301,13 +301,13 @@ fn group(ui: &mut egui::Ui, name: &str, members: &[&Value], stats: &Stats, act: 
                 titles(ui, name, &sub, &[], &sum_metrics(&members.iter().filter_map(|c| stat_of(stats, s(c, "Id"))).collect::<Vec<_>>()));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if danger(ui, t("Remove all"), t("Remove every container in this group")) {
-                        *act = Some(Act::Confirm(tf!("Remove all {n} containers in {name}? Their anonymous volumes go too; named volumes stay.", n = ids.len(), name = name), rm_args(&ids)));
+                        *act = Some(Act::Confirm(tf!("Remove all {n} containers in {name}? Their anonymous volumes go too; named volumes stay.", n = ids.len(), name = name), rm_args(&ids), tf!("Removed {n} containers", n = ids.len())));
                     }
                     if running > 0 && btn(ui, t("Stop all"), t("Stop the running containers")) {
-                        *act = Some(Act::Exec(["stop"].map(String::from).into_iter().chain(strings(&ids)).collect()));
+                        *act = Some(Act::Exec(["stop"].map(String::from).into_iter().chain(strings(&ids)).collect(), tf!("Stopped {n} containers", n = ids.len())));
                     }
                     if running < ids.len() && primary(ui, t("Start all"), t("Start the stopped containers")) {
-                        *act = Some(Act::Exec(["start"].map(String::from).into_iter().chain(strings(&ids)).collect()));
+                        *act = Some(Act::Exec(["start"].map(String::from).into_iter().chain(strings(&ids)).collect(), tf!("Started {n} containers", n = ids.len())));
                     }
                 });
             })
@@ -331,14 +331,14 @@ fn container_row(ui: &mut egui::Ui, c: &Value, stats: &Stats, act: &mut Option<A
     };
     let metrics = if state == "running" { stat_of(stats, &id).map(container_metrics).unwrap_or_default() } else { vec![] };
     row_m(ui, Some(state_color(c)), &name, &sub, &links, &metrics, |ui| {
-        if danger(ui, t("Remove"), t("Remove container")) { *act = Some(Act::Confirm(tf!("Remove container {name}? Its anonymous volumes go too; named volumes stay.", name = name), rm_args(std::slice::from_ref(&id)))); }
+        if danger(ui, t("Remove"), t("Remove container")) { *act = Some(Act::Confirm(tf!("Remove container {name}? Its anonymous volumes go too; named volumes stay.", name = name), rm_args(std::slice::from_ref(&id)), tf!("Removed {name}", name = name))); }
         if btn(ui, t("Info"), t("Inspect")) { *act = Some(Act::Inspect(name.clone(), vec!["inspect".into(), id.clone()])); }
         if btn(ui, t("Logs"), t("Show logs")) { *act = Some(Act::Logs(id.clone())); }
         if state == "running" {
             if btn(ui, t("Shell"), t("Open a shell in this container")) { *act = Some(Act::Shell(id.clone())); }
-            if btn(ui, t("Restart"), t("Restart")) { *act = Some(Act::Exec(vec!["restart".into(), id.clone()])); }
-            if btn(ui, t("Stop"), t("Stop")) { *act = Some(Act::Exec(vec!["stop".into(), id.clone()])); }
-        } else if primary(ui, t("Start"), t("Start")) { *act = Some(Act::Exec(vec!["start".into(), id.clone()])); }
+            if btn(ui, t("Restart"), t("Restart")) { *act = Some(Act::Exec(vec!["restart".into(), id.clone()], tf!("Restarted {name}", name = name))); }
+            if btn(ui, t("Stop"), t("Stop")) { *act = Some(Act::Exec(vec!["stop".into(), id.clone()], tf!("Stopped {name}", name = name))); }
+        } else if primary(ui, t("Start"), t("Start")) { *act = Some(Act::Exec(vec!["start".into(), id.clone()], tf!("Started {name}", name = name))); }
     });
 }
 
@@ -364,7 +364,7 @@ pub fn images(ui: &mut egui::Ui, rows: &[Value], f: &str, act: &mut Option<Act>)
         // Remove by name when there is one: removing by id would delete every tag of the image.
         let target = if name == "<none>" { id.clone() } else { name.clone() };
         row(ui, None, &name, &sub, |ui| {
-            if danger(ui, t("Remove"), t("Remove image")) { *act = Some(Act::Confirm(tf!("Remove image {name}?", name = name), vec!["rmi".into(), target.clone()])); }
+            if danger(ui, t("Remove"), t("Remove image")) { *act = Some(Act::Confirm(tf!("Remove image {name}?", name = name), vec!["rmi".into(), target.clone()], tf!("Removed image {name}", name = name))); }
             if btn(ui, t("Info"), t("Inspect")) { *act = Some(Act::Inspect(name.clone(), vec!["image".into(), "inspect".into(), id.clone()])); }
             if primary(ui, t("Run"), t("Run a container from this image")) { *act = Some(Act::Run(target.clone())); }
         });
@@ -378,7 +378,7 @@ pub fn volumes(ui: &mut egui::Ui, rows: &[Value], f: &str, act: &mut Option<Act>
     for v in hits {
         let name = s(v, "Name").to_string();
         row(ui, None, &name, &format!("{}  ·  {}", s(v, "Driver"), s(v, "Mountpoint")), |ui| {
-            if danger(ui, t("Remove"), t("Remove volume")) { *act = Some(Act::Confirm(tf!("Remove volume {name}? Its data is lost.", name = name), vec!["volume".into(), "rm".into(), name.clone()])); }
+            if danger(ui, t("Remove"), t("Remove volume")) { *act = Some(Act::Confirm(tf!("Remove volume {name}? Its data is lost.", name = name), vec!["volume".into(), "rm".into(), name.clone()], tf!("Removed volume {name}", name = name))); }
         });
     }
 }
@@ -394,7 +394,7 @@ pub fn networks(ui: &mut egui::Ui, rows: &[Value], f: &str, act: &mut Option<Act
         let name = s(n, "name").to_string();
         let sub = format!("{}  ·  {}", s(n, "driver"), n.pointer("/subnets/0/subnet").and_then(Value::as_str).unwrap_or(t("no subnet")));
         row(ui, None, &name, &sub, |ui| {
-            if !BUILT_IN_NETWORKS.contains(&name.as_str()) && danger(ui, t("Remove"), t("Remove network")) { *act = Some(Act::Confirm(tf!("Remove network {name}?", name = name), vec!["network".into(), "rm".into(), name.clone()])); }
+            if !BUILT_IN_NETWORKS.contains(&name.as_str()) && danger(ui, t("Remove"), t("Remove network")) { *act = Some(Act::Confirm(tf!("Remove network {name}?", name = name), vec!["network".into(), "rm".into(), name.clone()], tf!("Removed network {name}", name = name))); }
         });
     }
 }
@@ -407,10 +407,10 @@ pub fn pods(ui: &mut egui::Ui, rows: &[Value], f: &str, act: &mut Option<Act>) {
         let (id, st, name) = (s(p, "Id").to_string(), s(p, "Status"), s(p, "Name").to_string());
         let n = p.get("Containers").and_then(Value::as_array).map_or(0, Vec::len);
         row(ui, Some(if st == "Running" { GREEN } else if st == "Exited" { IDLE } else { AMBER }), &name, &tf!("{status}  ·  {n} containers", status = st, n = n), |ui| {
-            if danger(ui, t("Remove"), t("Remove pod and its containers")) { *act = Some(Act::Confirm(tf!("Remove pod {name} and its containers?", name = name), vec!["pod".into(), "rm".into(), "-f".into(), id.clone()])); }
+            if danger(ui, t("Remove"), t("Remove pod and its containers")) { *act = Some(Act::Confirm(tf!("Remove pod {name} and its containers?", name = name), vec!["pod".into(), "rm".into(), "-f".into(), id.clone()], tf!("Removed pod {name}", name = name))); }
             if st == "Running" {
-                if btn(ui, t("Stop"), t("Stop")) { *act = Some(Act::Exec(vec!["pod".into(), "stop".into(), id.clone()])); }
-            } else if primary(ui, t("Start"), t("Start")) { *act = Some(Act::Exec(vec!["pod".into(), "start".into(), id.clone()])); }
+                if btn(ui, t("Stop"), t("Stop")) { *act = Some(Act::Exec(vec!["pod".into(), "stop".into(), id.clone()], tf!("Stopped pod {name}", name = name))); }
+            } else if primary(ui, t("Start"), t("Start")) { *act = Some(Act::Exec(vec!["pod".into(), "start".into(), id.clone()], tf!("Started pod {name}", name = name))); }
         });
     }
 }
@@ -424,11 +424,11 @@ pub fn machines(ui: &mut egui::Ui, rows: &[Value], act: &mut Option<Act>) {
         let sub = tf!("{vm}  ·  {cpus} CPUs  ·  {mem} memory  ·  {disk} disk", vm = s(m, "VMType"), cpus = m.get("CPUs").and_then(Value::as_u64).unwrap_or(0), mem = human_size(bytes("Memory")), disk = human_size(bytes("DiskSize")));
         row(ui, Some(if up { GREEN } else { IDLE }), &name, &sub, |ui| {
             if danger(ui, t("Delete"), t("Delete the machine and everything inside it")) {
-                *act = Some(Act::Confirm(tf!("Delete machine {name}? Every container, image and volume inside it is lost for good.", name = name), vec!["machine".into(), "rm".into(), "-f".into(), name.clone()]));
+                *act = Some(Act::Confirm(tf!("Delete machine {name}? Every container, image and volume inside it is lost for good.", name = name), vec!["machine".into(), "rm".into(), "-f".into(), name.clone()], tf!("Deleted machine {name}", name = name)));
             }
             if up {
-                if danger(ui, t("Stop"), t("Stop the machine (stops all its containers)")) { *act = Some(Act::Confirm(tf!("Stop machine {name}? Every container in it stops.", name = name), vec!["machine".into(), "stop".into(), name.clone()])); }
-            } else if primary(ui, t("Start"), t("Start the machine")) { *act = Some(Act::Exec(vec!["machine".into(), "start".into(), name.clone()])); }
+                if danger(ui, t("Stop"), t("Stop the machine (stops all its containers)")) { *act = Some(Act::Confirm(tf!("Stop machine {name}? Every container in it stops.", name = name), vec!["machine".into(), "stop".into(), name.clone()], tf!("Stopped machine {name}", name = name))); }
+            } else if primary(ui, t("Start"), t("Start the machine")) { *act = Some(Act::Exec(vec!["machine".into(), "start".into(), name.clone()], tf!("Started machine {name}", name = name))); }
         });
     }
 }
@@ -554,13 +554,13 @@ pub fn system(ui: &mut egui::Ui, data: Option<&Value>, stats: &Stats, hist: &Vec
     });
 
     ui.label(RichText::new(t("Clean up").to_uppercase()).weak().small());
-    for (label, msg, args) in [
-        (t("Remove stopped containers"), t("Remove all stopped containers?"), vec!["container", "prune", "-f"]),
-        (t("Remove unused images"), t("Remove all unused images?"), vec!["image", "prune", "-a", "-f"]),
-        (t("Remove unused volumes"), t("Remove all unused volumes? Their data is lost."), vec!["volume", "prune", "-f"]),
+    for (label, msg, args, done) in [
+        (t("Remove stopped containers"), t("Remove all stopped containers?"), vec!["container", "prune", "-f"], t("Removed stopped containers")),
+        (t("Remove unused images"), t("Remove all unused images?"), vec!["image", "prune", "-a", "-f"], t("Removed unused images")),
+        (t("Remove unused volumes"), t("Remove all unused volumes? Their data is lost."), vec!["volume", "prune", "-f"], t("Removed unused volumes")),
     ] {
         row(ui, None, label, "", |ui| {
-            if danger(ui, t("Clean up"), label) { *act = Some(Act::Confirm(msg.into(), args.iter().map(|a| a.to_string()).collect())); }
+            if danger(ui, t("Clean up"), label) { *act = Some(Act::Confirm(msg.into(), args.iter().map(|a| a.to_string()).collect(), done.into())); }
         });
     }
 }

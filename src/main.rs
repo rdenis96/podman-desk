@@ -102,8 +102,10 @@ enum Msg {
 
 /// What a row asked for; applied after drawing so the data stays immutably borrowed while drawing.
 enum Act {
-    Exec(Vec<String>),
-    Confirm(String, Vec<String>),
+    /// Command, and the summary shown in the footer when it succeeds (empty: the raw command).
+    Exec(Vec<String>, String),
+    /// Question, command, and the footer summary on success.
+    Confirm(String, Vec<String>, String),
     Logs(String),
     Inspect(String, Vec<String>),
     Shell(String),
@@ -148,7 +150,7 @@ struct App {
     status: Option<(bool, String, Instant)>,
     offline: Option<String>,
     viewer: Option<Viewer>,
-    confirm: Option<(String, Vec<String>)>,
+    confirm: Option<(String, Vec<String>, String)>,
     run: Option<RunForm>,
     machine: Option<(podman::NewMachine, String)>,
     ask: Option<(Ask, String)>,
@@ -301,12 +303,12 @@ impl App {
     }
 
     /// Runs a CLI command in the background, reports the result, then refreshes.
-    fn exec(&mut self, ctx: &egui::Context, args: Vec<String>) {
+    fn exec(&mut self, ctx: &egui::Context, args: Vec<String>, done: String) {
         self.busy += 1;
         let (tx, ctx) = (self.tx.clone(), ctx.clone());
         std::thread::spawn(move || {
             let a: Vec<&str> = args.iter().map(String::as_str).collect();
-            let _ = tx.send(Msg::Done(podman::run(&a).map(|_| tf!("{cli} {args}  (done)", cli = engine().cli(), args = args.join(" ")))));
+            let _ = tx.send(Msg::Done(podman::run(&a).map(|_| if done.is_empty() { tf!("{cli} {args}  (done)", cli = engine().cli(), args = args.join(" ")) } else { done })));
             ctx.request_repaint();
         });
     }
@@ -398,8 +400,8 @@ impl App {
 
     fn apply(&mut self, ctx: &egui::Context, act: Act) {
         match act {
-            Act::Exec(a) => self.exec(ctx, a),
-            Act::Confirm(m, a) => self.confirm = Some((m, a)),
+            Act::Exec(a, done) => self.exec(ctx, a, done),
+            Act::Confirm(m, a, done) => self.confirm = Some((m, a, done)),
             Act::Logs(id) => self.view(ctx, tf!("Logs · {id}", id = &id[..12.min(id.len())]), Some(id.clone()), vec!["logs".into(), id]),
             Act::Inspect(t, a) => self.view(ctx, tf!("Inspect · {name}", name = t), None, a),
             Act::Shell(id) => {
@@ -414,7 +416,7 @@ impl App {
             Act::NewMachine => self.machine = Some(new_machine_form()),
             Act::Run(image) => self.run = Some(RunForm { image, ..Default::default() }),
             // Empty args mark this confirm as "stop the distro" rather than a CLI command.
-            Act::StopWsl => self.confirm = Some((t("Stop the WSL distro the engine runs in? Every container in it stops; they start again with the distro.").into(), vec![])),
+            Act::StopWsl => self.confirm = Some((t("Stop the WSL distro the engine runs in? Every container in it stops; they start again with the distro.").into(), vec![], String::new())),
         }
     }
 }
@@ -571,7 +573,7 @@ impl eframe::App for App {
                         if missing {
                             if action(ui, t("Open Settings"), t("Choose the engine or set the path to its CLI"), Tone::Neutral) { switch = Some(Tab::Settings); }
                         } else if is_podman {
-                            if action(ui, t("Start default machine"), "podman machine start", Tone::Primary) { act = Some(Act::Exec(vec!["machine".into(), "start".into()])); }
+                            if action(ui, t("Start default machine"), "podman machine start", Tone::Primary) { act = Some(Act::Exec(vec!["machine".into(), "start".into()], t("Started the default machine").into())); }
                             if action(ui, t("New machine"), t("Create a Podman machine"), Tone::Neutral) { new_machine = true; }
                         } else if action(ui, t("Refresh"), t("Try again"), Tone::Primary) { self.force = true; }
                     });
@@ -755,21 +757,21 @@ impl App {
         if let Some(z) = set_zoom { self.cfg.zoom = z; ctx.set_zoom_factor(z); changed = true; }
         if changed { self.cfg.save(); }
         if repick { self.pick_engine(&ctx); }
-        if test { self.exec(&ctx, vec!["--version".into()]); }
+        if test { self.exec(&ctx, vec!["--version".into()], String::new()); }
     }
 }
 
 impl App {
     fn dialogs(&mut self, ctx: &egui::Context) {
-        let mut exec: Option<Vec<String>> = None;
+        let mut exec: Option<(Vec<String>, String)> = None;
         let mut view: Option<(String, Option<String>, Vec<String>)> = None;
 
-        if let Some((msg, args)) = self.confirm.clone() {
+        if let Some((msg, args, done)) = self.confirm.clone() {
             let mut open = true;
             egui::Window::new(t("Are you sure?")).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).open(&mut open).show(ctx, |ui| {
                 ui.label(msg);
                 ui.horizontal(|ui| {
-                    if action(ui, t("Yes, do it"), t("Confirm"), Tone::Danger) { exec = Some(args.clone()); self.confirm = None; }
+                    if action(ui, t("Yes, do it"), t("Confirm"), Tone::Danger) { exec = Some((args.clone(), done.clone())); self.confirm = None; }
                     if action(ui, t("Cancel"), t("Close without doing anything"), Tone::Neutral) { self.confirm = None; }
                 });
             });
@@ -791,9 +793,9 @@ impl App {
             if go && !text.trim().is_empty() {
                 let t = text.trim().to_string();
                 exec = Some(match kind {
-                    Ask::Pull => vec!["pull".into(), t],
-                    Ask::Volume => vec!["volume".into(), "create".into(), t],
-                    Ask::Network => vec!["network".into(), "create".into(), t],
+                    Ask::Pull => (vec!["pull".into(), t.clone()], tf!("Pulled {name}", name = t)),
+                    Ask::Volume => (vec!["volume".into(), "create".into(), t.clone()], tf!("Created volume {name}", name = t)),
+                    Ask::Network => (vec!["network".into(), "create".into(), t.clone()], tf!("Created network {name}", name = t)),
                 });
                 open = false;
             }
@@ -827,7 +829,7 @@ impl App {
                     }
                 }
                 a.push(f.image.trim().into());
-                exec = Some(a);
+                exec = Some((a, tf!("Started a container from {image}", image = f.image.trim())));
                 open = false;
             }
             if !open { self.run = None; }
@@ -859,7 +861,7 @@ impl App {
             });
             if go {
                 match podman::machine_init_args(m) {
-                    Ok(a) => { exec = Some(a); open = false; }
+                    Ok(a) => { exec = Some((a, tf!("Created machine {name}", name = m.name.trim()))); open = false; }
                     Err(e) => *err = e,
                 }
             }
@@ -891,8 +893,8 @@ impl App {
             if !open { self.viewer = None; }
         }
 
-        if let Some(a) = exec {
-            if a.is_empty() { self.stop_wsl(ctx); } else { self.exec(ctx, a); }
+        if let Some((a, done)) = exec {
+            if a.is_empty() { self.stop_wsl(ctx); } else { self.exec(ctx, a, done); }
         }
         if let Some((t, l, a)) = view { self.view(ctx, t, l, a); }
     }
