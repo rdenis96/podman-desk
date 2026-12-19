@@ -1,7 +1,7 @@
 //! One list view per tab. Every row is a rounded card: status dot, title + subtitle, actions on the right.
 use crate::podman::{ago, engine, first_name, human_size, open_url, port_items, ports, s, since, Stat};
 use crate::i18n::{t, tf};
-use crate::{Act, AMBER, GREEN, RED};
+use crate::{Act, Ask, AMBER, GREEN, RED};
 use eframe::egui::{self, collapsing_header::CollapsingState, Align, Color32, Layout, RichText};
 use serde_json::Value;
 use std::collections::{HashMap, VecDeque};
@@ -172,9 +172,15 @@ fn note(ui: &mut egui::Ui, text: &str) {
     ui.vertical_centered(|ui| ui.label(RichText::new(text).weak().size(15.0)));
 }
 
-fn empty(ui: &mut egui::Ui, n: usize) -> bool {
-    if n == 0 { note(ui, t("Nothing here yet")); }
-    n == 0
+/// A tab with no rows at all: say what is missing and, where the tab has a create action, offer it.
+fn empty(ui: &mut egui::Ui, n: usize, msg: &str, create: Option<(&str, &str, Act)>, act: &mut Option<Act>) -> bool {
+    if n > 0 { return false; }
+    note(ui, msg);
+    if let Some((label, tip, a)) = create {
+        ui.add_space(10.0);
+        ui.vertical_centered(|ui| { if primary(ui, label, tip) { *act = Some(a); } });
+    }
+    true
 }
 
 /// The filter hid every row of a list that does have rows.
@@ -257,7 +263,7 @@ fn group_of(c: &Value) -> Option<String> {
 fn container_text(c: &Value) -> String { format!("{} {} {}", first_name(c), s(c, "Image"), ports(c)) }
 
 pub fn containers(ui: &mut egui::Ui, rows: &[Value], f: &str, state: StateFilter, stats: &Stats, act: &mut Option<Act>) {
-    if empty(ui, rows.len()) { return; }
+    if empty(ui, rows.len(), t("No containers yet."), Some((t("+ Run image"), t("Run a container from an image"), Act::Run(String::new()))), act) { return; }
     let mut order: Vec<String> = vec![];
     let mut groups: HashMap<String, Vec<&Value>> = HashMap::new();
     let mut singles: Vec<&Value> = vec![];
@@ -339,7 +345,7 @@ fn container_row(ui: &mut egui::Ui, c: &Value, stats: &Stats, act: &mut Option<A
 // ---------- other tabs ----------
 
 pub fn images(ui: &mut egui::Ui, rows: &[Value], f: &str, act: &mut Option<Act>) {
-    if empty(ui, rows.len()) { return; }
+    if empty(ui, rows.len(), t("No images yet."), Some((t("Pull image"), t("Download an image"), Act::Ask(Ask::Pull))), act) { return; }
     // podman lists an image once per tag; show one row per tag, each image once.
     let mut seen = std::collections::HashSet::new();
     let tags: Vec<(&Value, String)> = rows
@@ -366,7 +372,7 @@ pub fn images(ui: &mut egui::Ui, rows: &[Value], f: &str, act: &mut Option<Act>)
 }
 
 pub fn volumes(ui: &mut egui::Ui, rows: &[Value], f: &str, act: &mut Option<Act>) {
-    if empty(ui, rows.len()) { return; }
+    if empty(ui, rows.len(), t("No volumes yet."), Some((t("+ New volume"), t("Create a volume"), Act::Ask(Ask::Volume))), act) { return; }
     let hits: Vec<&Value> = shown(rows, f, |v| s(v, "Name").to_string()).collect();
     if no_match(ui, f, hits.len()) { return; }
     for v in hits {
@@ -381,7 +387,7 @@ pub fn volumes(ui: &mut egui::Ui, rows: &[Value], f: &str, act: &mut Option<Act>
 const BUILT_IN_NETWORKS: [&str; 5] = ["podman", "bridge", "host", "none", "nat"];
 
 pub fn networks(ui: &mut egui::Ui, rows: &[Value], f: &str, act: &mut Option<Act>) {
-    if empty(ui, rows.len()) { return; }
+    if empty(ui, rows.len(), t("No networks yet."), Some((t("+ New network"), t("Create a network"), Act::Ask(Ask::Network))), act) { return; }
     let hits: Vec<&Value> = shown(rows, f, |n| s(n, "name").to_string()).collect();
     if no_match(ui, f, hits.len()) { return; }
     for n in hits {
@@ -394,7 +400,7 @@ pub fn networks(ui: &mut egui::Ui, rows: &[Value], f: &str, act: &mut Option<Act
 }
 
 pub fn pods(ui: &mut egui::Ui, rows: &[Value], f: &str, act: &mut Option<Act>) {
-    if empty(ui, rows.len()) { return; }
+    if empty(ui, rows.len(), &tf!("No pods yet. Create one with {cli} pod create.", cli = engine().cli()), None, act) { return; }
     let hits: Vec<&Value> = shown(rows, f, |p| s(p, "Name").to_string()).collect();
     if no_match(ui, f, hits.len()) { return; }
     for p in hits {
@@ -410,7 +416,7 @@ pub fn pods(ui: &mut egui::Ui, rows: &[Value], f: &str, act: &mut Option<Act>) {
 }
 
 pub fn machines(ui: &mut egui::Ui, rows: &[Value], act: &mut Option<Act>) {
-    if empty(ui, rows.len()) { return; }
+    if empty(ui, rows.len(), t("No machines yet."), Some((t("+ New machine"), t("Create a Podman virtual machine"), Act::NewMachine)), act) { return; }
     for m in rows {
         let name = s(m, "Name").trim_end_matches('*').to_string();
         let up = m.get("Running").and_then(Value::as_bool).unwrap_or(false);

@@ -109,6 +109,9 @@ enum Act {
     Shell(String),
     Run(String),
     StopWsl,
+    /// Open the one-field dialog of the Images / Volumes / Networks tab's create button.
+    Ask(Ask),
+    NewMachine,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -407,6 +410,8 @@ impl App {
                     ctx.request_repaint();
                 });
             }
+            Act::Ask(kind) => self.ask = Some((kind, String::new())),
+            Act::NewMachine => self.machine = Some(new_machine_form()),
             Act::Run(image) => self.run = Some(RunForm { image, ..Default::default() }),
             // Empty args mark this confirm as "stop the distro" rather than a CLI command.
             Act::StopWsl => self.confirm = Some((t("Stop the WSL distro the engine runs in? Every container in it stops; they start again with the distro.").into(), vec![])),
