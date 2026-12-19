@@ -212,12 +212,15 @@ fn group_of(c: &Value) -> Option<String> {
     (!pod.is_empty()).then(|| tf!("pod {pod}", pod = pod))
 }
 
+/// What the filter searches: name, image and published ports (so 5432 finds the database).
+fn container_text(c: &Value) -> String { format!("{} {} {}", first_name(c), s(c, "Image"), ports(c)) }
+
 pub fn containers(ui: &mut egui::Ui, rows: &[Value], f: &str, stats: &Stats, act: &mut Option<Act>) {
     if empty(ui, rows.len()) { return; }
     let mut order: Vec<String> = vec![];
     let mut groups: HashMap<String, Vec<&Value>> = HashMap::new();
     let mut singles: Vec<&Value> = vec![];
-    let hits: Vec<&Value> = shown(rows, f, |c| format!("{} {}", first_name(c), s(c, "Image"))).collect();
+    let hits: Vec<&Value> = shown(rows, f, container_text).collect();
     if no_match(ui, f, hits.len()) { return; }
     for c in hits {
         match group_of(c) {
@@ -519,6 +522,13 @@ pub fn system(ui: &mut egui::Ui, data: Option<&Value>, stats: &Stats, hist: &Vec
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn filter_finds_a_container_by_port() {
+        let c = json!({ "Names": ["web"], "Image": "nginx", "Ports": [{ "host_port": 18090, "container_port": 80, "range": 3, "protocol": "tcp" }, { "host_port": 5432, "container_port": 5432 }] });
+        let hit = |f: &str| shown(std::slice::from_ref(&c), f, container_text).count() == 1;
+        assert!(hit("5432") && hit("18090") && hit("web") && hit("nginx") && !hit("9999"));
+    }
 
     #[test]
     fn exit_code_colour_rule() {
