@@ -367,17 +367,45 @@ elif command -v rpm >/dev/null; then
 else exit 5; fi"#;
 
 #[cfg(windows)]
-fn wsl_pkg(action: &str) -> Result<String, String> {
+fn wsl_pkg(action: &str, on_line: impl FnMut(String)) -> Result<String, String> {
     let b = bin();
     let w = wsl_words(&b).ok_or("not a WSL CLI")?;
-    let o = base("wsl.exe".into()).args(wsl_root(&w)).args(["sh", "-c", WSL_PKG, "sh", action, w[w.len() - 1]]).output().map_err(|e| e.to_string())?;
-    let text = String::from_utf8_lossy(&o.stdout).trim().to_string();
-    match o.status.code() {
-        Some(0) => Ok(text),
+    let mut c = base("wsl.exe".into());
+    c.args(wsl_root(&w)).args(["sh", "-c", WSL_PKG, "sh", action, w[w.len() - 1]]);
+    let (code, out, err) = stream(c, on_line)?;
+    match code {
+        Some(0) => Ok(out.trim().to_string()),
         Some(4) => Err(format!("{} was not installed from a package, so Tender cannot update it", w[w.len() - 1])),
         Some(3 | 5) => Err("no package manager Tender knows (apt, dnf) for this CLI".into()),
-        _ => Err(last_lines(&format!("{text}\n{}", String::from_utf8_lossy(&o.stderr)))),
+        _ => Err(last_lines(&format!("{out}\n{err}"))),
     }
+}
+
+/// Runs a command and hands each output line to on_line as it comes, so the user sees progress.
+/// Progress bars redraw with carriage returns, so those end a line too. Returns exit code, stdout and stderr.
+fn stream(mut c: Command, mut on_line: impl FnMut(String)) -> Result<(Option<i32>, String, String), String> {
+    use std::io::Read;
+    use std::process::Stdio;
+    let mut p = c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| e.to_string())?;
+    let mut err = p.stderr.take().ok_or("no stderr")?;
+    let errs = std::thread::spawn(move || { let mut s = String::new(); let _ = err.read_to_string(&mut s); s });
+    let mut out = p.stdout.take().ok_or("no stdout")?;
+    let (mut all, mut line, mut buf) = (String::new(), Vec::new(), [0u8; 4096]);
+    let mut flush = |line: &mut Vec<u8>, all: &mut String| {
+        let l = String::from_utf8_lossy(line).trim().to_string();
+        line.clear();
+        if l.chars().count() > 1 { all.push_str(&l); all.push('\n'); on_line(l); } // skips winget's one-character spinner
+    };
+    loop {
+        let n = out.read(&mut buf).unwrap_or(0);
+        if n == 0 { break; }
+        for &b in &buf[..n] {
+            if b == b'\n' || b == b'\r' { flush(&mut line, &mut all); } else { line.push(b); }
+        }
+    }
+    flush(&mut line, &mut all);
+    let code = p.wait().map_err(|e| e.to_string())?.code();
+    Ok((code, all, errs.join().unwrap_or_default()))
 }
 
 /// "docker.io 29.1.3-0ubuntu3 29.1.4-0ubuntu1" -> an Update; same versions mean nothing newer.
@@ -396,7 +424,7 @@ fn last_lines(t: &str) -> String {
 /// Inside WSL the distro's own package is what can be installed, so its version is the one compared, not GitHub's.
 pub fn check_update() -> Result<Update, String> {
     #[cfg(windows)]
-    if is_wsl() { return wsl_pkg("check").and_then(|l| pkg_update(&l).ok_or_else(|| "unexpected package manager output".into())); }
+    if is_wsl() { return wsl_pkg("check", |_| {}).and_then(|l| pkg_update(&l).ok_or_else(|| "unexpected package manager output".into())); }
     let e = engine();
     let current = run(&["--version"])?;
     let mut c = Command::new(if cfg!(windows) { "curl.exe" } else { "curl" });
@@ -443,26 +471,27 @@ pub fn upgrade_hint() -> String {
 
 /// Upgrades the CLI with no window: apt or dnf inside WSL, winget on Windows, Homebrew on macOS.
 /// Docker Desktop and similar apps update from their own menu; this only moves the CLI.
-pub fn upgrade_cli() -> Result<String, String> {
+/// on_line gets each line of the tool's output while it runs.
+pub fn upgrade_cli(on_line: impl FnMut(String)) -> Result<String, String> {
     let e = engine();
     #[cfg(windows)]
     {
-        if is_wsl() { return wsl_pkg("up").map(|_| format!("{} updated", e.label())); }
+        if is_wsl() { return wsl_pkg("up", on_line).map(|_| format!("{} updated", e.label())); }
         let id = match e { Engine::Podman => "Podman.CLI", Engine::Docker => "Docker.DockerCLI", Engine::Nerdctl => return Err("nerdctl has no winget package".into()) };
-        let o = base("winget".into())
-            .args(["upgrade", "--id", id, "--exact", "--silent", "--disable-interactivity", "--accept-package-agreements", "--accept-source-agreements"])
-            .output().map_err(|err| format!("winget not found ({err}); update {} the way you installed it", e.label()))?;
-        // winget redraws progress with carriage returns; keep what follows the last one on each line.
-        let text: String = String::from_utf8_lossy(&o.stdout).lines().map(|l| l.rsplit('\r').next().unwrap_or(l)).collect::<Vec<_>>().join("\n");
-        if o.status.success() { Ok(format!("{} updated with winget", e.label())) } else { Err(format!("winget could not update {}:\n{}", e.label(), last_lines(&text))) }
+        let mut c = base("winget".into());
+        c.args(["upgrade", "--id", id, "--exact", "--silent", "--disable-interactivity", "--accept-package-agreements", "--accept-source-agreements"]);
+        let (code, out, _) = stream(c, on_line).map_err(|err| format!("winget not found ({err}); update {} the way you installed it", e.label()))?;
+        if code == Some(0) { Ok(format!("{} updated with winget", e.label())) } else { Err(format!("winget could not update {}:\n{}", e.label(), last_lines(&out))) }
     }
     #[cfg(target_os = "macos")]
     {
-        let o = base("brew".into()).args(["upgrade", e.cli()]).output().map_err(|err| format!("Homebrew not found ({err}); update {} the way you installed it", e.label()))?;
-        if o.status.success() { Ok(format!("{} updated with Homebrew", e.label())) } else { Err(last_lines(&String::from_utf8_lossy(&o.stderr))) }
+        let mut c = base("brew".into());
+        c.args(["upgrade", e.cli()]);
+        let (code, out, err) = stream(c, on_line).map_err(|err| format!("Homebrew not found ({err}); update {} the way you installed it", e.label()))?;
+        if code == Some(0) { Ok(format!("{} updated with Homebrew", e.label())) } else { Err(last_lines(&format!("{out}\n{err}"))) }
     }
     #[cfg(not(any(windows, target_os = "macos")))]
-    { Err(format!("Update {} with your package manager", e.label())) }
+    { let _ = on_line; Err(format!("Update {} with your package manager", e.label())) }
 }
 
 /// One row of `podman stats`; the CLI prints every number as text with units.

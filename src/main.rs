@@ -88,6 +88,7 @@ enum Msg {
     Data(Tab, Result<Value, String>),
     Stats(Result<Vec<Stat>, String>),
     Update(Result<podman::Update, String>),
+    Upgrading(String),
     Upgraded(Result<String, String>),
     Done(Result<String, String>),
     Text(String, Result<String, String>),
@@ -149,6 +150,8 @@ struct App {
     update_checked: bool,
     /// The user stopped the engine's WSL distro: nothing is fetched (that would boot it again) until they start it.
     wsl_stopped: Option<String>,
+    /// While Update runs: the latest line of its output, shown in the banner.
+    upgrading: Option<String>,
 }
 
 fn new_machine_form() -> (podman::NewMachine, String) {
@@ -211,7 +214,7 @@ impl App {
             tab: Tab::Containers, data: HashMap::new(), filter: String::new(), tx, rx,
             last_fetch: Instant::now(), force: true, fetching: false, stats_fetching: false, last_stats: Instant::now(), stats: Stats::new(), hist: VecDeque::new(), busy: 0, status: None,
             offline: None, viewer: None, confirm: None, run: None, machine: None, ask: None,
-            path_edit: cfg.path.clone(), cfg, detecting: false, update_checked: false, wsl_stopped: None,
+            path_edit: cfg.path.clone(), cfg, detecting: false, update_checked: false, wsl_stopped: None, upgrading: None,
         };
         app.pick_engine(&cc.egui_ctx);
         app
@@ -346,8 +349,10 @@ impl App {
                     if self.hist.len() > 120 { self.hist.pop_front(); }
                 }
                 Msg::Update(r) => self.update = r.ok().filter(|u| u.newer),
+                Msg::Upgrading(l) => self.upgrading = Some(l),
                 Msg::Upgraded(r) => {
                     self.busy = self.busy.saturating_sub(1);
+                    self.upgrading = None;
                     if r.is_ok() { self.update = None; self.force = true; }
                     self.status = Some((r.is_ok(), r.unwrap_or_else(|e| e)));
                 }
@@ -489,7 +494,17 @@ impl eframe::App for App {
         let mut upgrade = false;
         let mut new_machine = false;
         egui::CentralPanel::default().show(ui, |ui| {
-            if let Some(u) = &self.update {
+            if let Some(l) = &self.upgrading {
+                egui::Frame::group(ui.style()).fill(AMBER.gamma_multiply(0.15)).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(RichText::new(format!("Updating {}…", engine().label())).color(AMBER).strong());
+                        ui.add(egui::Label::new(RichText::new(l).weak().monospace()).truncate());
+                    });
+                });
+                ui.add_space(6.0);
+            } else if let Some(u) = &self.update {
                 egui::Frame::group(ui.style()).fill(AMBER.gamma_multiply(0.15)).show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
@@ -592,9 +607,11 @@ impl eframe::App for App {
             self.update = None; // hides the button while it runs, so it cannot start twice
             self.busy += 1;
             self.status = Some((true, format!("Updating {}…", engine().label())));
+            self.upgrading = Some("Starting…".into());
             let (tx, ctx) = (self.tx.clone(), ctx.clone());
             std::thread::spawn(move || {
-                let _ = tx.send(Msg::Upgraded(podman::upgrade_cli()));
+                let r = podman::upgrade_cli(|l| { let _ = tx.send(Msg::Upgrading(l)); ctx.request_repaint(); });
+                let _ = tx.send(Msg::Upgraded(r));
                 ctx.request_repaint();
             });
         }
