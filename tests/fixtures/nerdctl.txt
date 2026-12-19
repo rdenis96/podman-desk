@@ -1,14 +1,81 @@
-# Canned nerdctl output for examples/fake_engine.rs. Hand-written in nerdctl's docker-compatible formats; replace with captured output.
+# Captured from nerdctl 2.4.4 (containerd in Ubuntu 24.04 under WSL) on 2026-12-19. stdout only, as the app reads it. Note: `rm -f -v missing` exits 0 with the error on stderr only.
 > --version
-nerdctl version 2.1.2
+nerdctl version 2.4.4
 > ps -a --no-trunc --format {{json .}}
-{"Command":"\"sleep 300\"","CreatedAt":"2026-12-19 11:00:00 +0000 UTC","ID":"0123456789ab0123456789ab0123456789ab0123456789ab0123456789ab0123","Image":"docker.io/library/alpine:latest","Labels":"","Names":"pinger","Ports":"","Status":"Up 5 minutes"}
+{"Command":"\"true\"","CreatedAt":"2026-12-19T18:42:07.231925375Z","ID":"c7e795103769fe100e8fde48a539450abb1974a3b7534ef33dafb800662d655a","Image":"docker.io/library/alpine:3.21","Platform":"linux/amd64","Names":"demo-tender-done","Ports":"","Status":"Exited (0) 33 seconds ago","Runtime":"io.containerd.runc.v2","Size":"","Labels":"containerd.io/restart.explicitly-stopped=false,io.containerd.image.config.stop-signal=SIGTERM,nerdctl/name=demo-tender-done,nerdctl/dns={\"DNSServers\":null,\"DNSResolvConfOptions\":null,\"DNSSearchDomains\":null},nerdctl/state-dir=/var/lib/nerdctl/1935db59/containers/default/c7e795103769fe100e8fde48a539450abb1974a3b7534ef33dafb800662d655a,nerdctl/hostname=c7e795103769,nerdctl/ipc={\"mode\":\"private\"},nerdctl/namespace=default,nerdctl/networks=[\"bridge\"],nerdctl/log-config={\"driver\":\"json-file\",\"address\":\"/run/containerd/containerd.sock\"},nerdctl/auto-remove=false,nerdctl/host-config={\"BlkioWeight\":0,\"CidFile\":\"\",\"Devices\":null},nerdctl/log-uri=binary:///usr/local/bin/nerdctl?_NERDCTL_INTERNAL_LOGGING=%2Fvar%2Flib%2Fnerdctl%2F1935db59,nerdctl/platform=linux/amd64,nerdctl/image-digest=sha256:bc21487101ae47172509130ee1092cc273a831968d64b617776d1f69c81e42ab,nerdctl/extraHosts=[]"}
+{"Command":"\"sh -c echo hello; echo oops >&2; sleep 900\"","CreatedAt":"2026-12-19T18:42:06.671056889Z","ID":"6f2715e9e86749ac4bbb9efecb2b02ad5ab56ff5f5aa1dabace4959abe60cd84","Image":"docker.io/library/alpine:3.21","Platform":"linux/amd64","Names":"demo-tender-web","Ports":"0.0.0.0:15453->53/udp, 0.0.0.0:18190-18192->80-82/tcp","Status":"Up","Runtime":"io.containerd.runc.v2","Size":"","Labels":"nerdctl/namespace=default,nerdctl/networks=[\"demo-tender-net\"],containerd.io/restart.explicitly-stopped=false,nerdctl/host-config={\"BlkioWeight\":0,\"CidFile\":\"\",\"Devices\":null},com.docker.compose.project=demo-tender,nerdctl/hostname=6f2715e9e867,nerdctl/name=demo-tender-web,nerdctl/dns={\"DNSServers\":null,\"DNSResolvConfOptions\":null,\"DNSSearchDomains\":null},nerdctl/image-digest=sha256:bc21487101ae47172509130ee1092cc273a831968d64b617776d1f69c81e42ab,nerdctl/log-config={\"driver\":\"json-file\",\"address\":\"/run/containerd/containerd.sock\"},nerdctl/state-dir=/var/lib/nerdctl/1935db59/containers/default/6f2715e9e86749ac4bbb9efecb2b02ad5ab56ff5f5aa1dabace4959abe60cd84,nerdctl/ipc={\"mode\":\"private\"},nerdctl/extraHosts=[],io.containerd.image.config.stop-signal=SIGTERM,nerdctl/log-uri=binary:///usr/local/bin/nerdctl?_NERDCTL_INTERNAL_LOGGING=%2Fvar%2Flib%2Fnerdctl%2F1935db59,nerdctl/mounts.0={\"Type\":\"volume\",\"Name\":\"demo-tender-vol\",\"Source\":\"/var/lib/nerdctl/1935db59/volumes/default/demo-tender-vol/_data\",\"Destination\":\"/data\",\"Driver\":\"local\",\"Mode\":\"\",\"RW\":true,\"Propagation\":\"\"},nerdctl/platform=linux/amd64,nerdctl/auto-remove=false"}
 > images --no-trunc --format {{json .}}
-{"ID":"sha256:ccc","Repository":"alpine","Tag":"latest","Size":"8.8MB","CreatedAt":"2026-12-01 10:00:00 +0000 UTC"}
+{"CreatedAt":"2026-12-19 20:41:33 +0200 EET","CreatedSince":"About a minute ago","Digest":"sha256:bc21487101ae47172509130ee1092cc273a831968d64b617776d1f69c81e42ab","ID":"sha256:bc21487101ae47172509130ee1092cc273a831968d64b617776d1f69c81e42ab","Repository":"demo-tender/alpine","Tag":"extra","Name":"docker.io/demo-tender/alpine:extra","Size":"8.462MB","BlobSize":"3.627MB","Platform":"linux/amd64"}
+{"CreatedAt":"2026-12-19 20:41:33 +0200 EET","CreatedSince":"About a minute ago","Digest":"sha256:bc21487101ae47172509130ee1092cc273a831968d64b617776d1f69c81e42ab","ID":"sha256:bc21487101ae47172509130ee1092cc273a831968d64b617776d1f69c81e42ab","Repository":"alpine","Tag":"3.21","Name":"docker.io/library/alpine:3.21","Size":"8.462MB","BlobSize":"3.627MB","Platform":"linux/amd64"}
 > volume ls --format {{json .}}
+{"Driver":"local","Labels":"","Mountpoint":"/var/lib/nerdctl/1935db59/volumes/default/demo-tender-vol/_data","Name":"demo-tender-vol","Scope":"local","Size":""}
 > network ls --format {{json .}}
-{"ID":"17f29b073143","Name":"bridge","Driver":"bridge","Labels":""}
-> network inspect bridge
-[{"Name":"bridge","IPAM":{"Config":[{"Subnet":"10.4.0.0/24"}]}}]
-!> system df --format {{json .}}
-unknown subcommand "df" for "system"
+{"ID":"26256227978f","Name":"demo-tender-net","Labels":""}
+{"ID":"17f29b073143","Name":"bridge","Labels":"nerdctl/default-network=true"}
+{"ID":"","Name":"host","Labels":""}
+{"ID":"","Name":"none","Labels":""}
+> network inspect demo-tender-net bridge host none
+[
+    {
+        "Name": "host",
+        "IPAM": {},
+        "Labels": null,
+        "Containers": {}
+    },
+    {
+        "Name": "none",
+        "IPAM": {},
+        "Labels": null,
+        "Containers": {}
+    },
+    {
+        "Name": "demo-tender-net",
+        "Id": "26256227978fccca5c950fee489c28ad3f7266644bbbcf6940acdff4e5051155",
+        "IPAM": {
+            "Config": [
+                {
+                    "Subnet": "10.4.1.0/24",
+                    "Gateway": "10.4.1.1"
+                }
+            ]
+        },
+        "Labels": null,
+        "Containers": {
+            "6f2715e9e86749ac4bbb9efecb2b02ad5ab56ff5f5aa1dabace4959abe60cd84": {
+                "Name": "demo-tender-web",
+                "MacAddress": "06:1a:dd:d9:74:32",
+                "IPv4Address": "10.4.1.2/24",
+                "IPv6Address": ""
+            }
+        }
+    },
+    {
+        "Name": "bridge",
+        "Id": "17f29b073143d8cd97b5bbe492bdeffec1c5fee55cc1fe2112c8b9335f8b6121",
+        "IPAM": {
+            "Config": [
+                {
+                    "Subnet": "10.4.0.0/24",
+                    "Gateway": "10.4.0.1"
+                }
+            ]
+        },
+        "Labels": {
+            "nerdctl/default-network": "true"
+        },
+        "Containers": {}
+    }
+]
+> stats --no-stream --format {{json .}}
+{"Name":"demo-tender-","ID":"6f2715e9e867","CPUPerc":"0.00%","MemUsage":"376KiB / 15.47GiB","MemPerc":"0.00%","NetIO":"1.72kB / 682B","BlockIO":"0B / 0B","PIDs":"1"}
+> info --format {{json .}}
+{"ID":"00000000-0000-0000-0000-000000000000","Driver":"overlayfs","Plugins":{"Log":["fluentd","journald","json-file","none","syslog"],"Storage":["native","overlayfs"]},"MemoryLimit":true,"SwapLimit":true,"CpuCfsPeriod":true,"CpuCfsQuota":true,"CPUShares":true,"CPUSet":true,"CPURealtime":false,"PidsLimit":true,"IPv4Forwarding":true,"BridgeNfIptables":true,"BridgeNfIp6tables":true,"OomKillDisable":false,"SystemTime":"2026-12-19T20:42:43.290730864+02:00","LoggingDriver":"json-file","CgroupDriver":"systemd","CgroupVersion":"2","KernelVersion":"6.18.58.1-microsoft-standard-WSL2","OperatingSystem":"Ubuntu 24.04.5 LTS","OSType":"linux","Architecture":"x86_64","NCPU":24,"MemTotal":16608354304,"Name":"demo-host","ServerVersion":"2.2.1","SecurityOptions":["name=seccomp,profile=builtin","name=cgroupns"],"Warnings":null}
+> system df --format {{json .}}
+{"Type":"Images","TotalCount":"1","Active":"1","Size":"12.1MB","Reclaimable":"0B (0%)"}
+{"Type":"Containers","TotalCount":"2","Active":"1","Size":"20.48kB","Reclaimable":"8.192kB (40%)"}
+{"Type":"Local Volumes","TotalCount":"1","Active":"1","Size":"0B","Reclaimable":"0B"}
+{"Type":"Build Cache","TotalCount":"0","Active":"0","Size":"0B","Reclaimable":"0B"}
+> logs --tail 500 -t 6f2715e9e86749ac4bbb9efecb2b02ad5ab56ff5f5aa1dabace4959abe60cd84
+2026-12-19T18:42:06.97531798Z hello
+2026-12-19T18:42:06.975421175Z oops
+> rm -f -v missing
