@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod docker;
+mod i18n;
 mod podman;
 mod views;
 
@@ -32,10 +33,12 @@ struct Settings {
     engine: String,
     /// Custom executable for the active engine; empty means find it.
     path: String,
+    /// "auto" (the OS language), "en" or a code from `i18n::LANGS`.
+    lang: String,
 }
 
 impl Default for Settings {
-    fn default() -> Self { Self { check_updates: true, dark: true, refresh: 3, zoom: 1.0, engine: "auto".into(), path: String::new() } }
+    fn default() -> Self { Self { check_updates: true, dark: true, refresh: 3, zoom: 1.0, engine: "auto".into(), path: String::new(), lang: "auto".into() } }
 }
 
 impl Settings {
@@ -63,13 +66,14 @@ impl Settings {
             zoom: v["zoom"].as_f64().map_or(d.zoom, |z| (z as f32).clamp(0.7, 2.0)),
             engine: v["engine"].as_str().filter(|e| Engine::from_name(e).is_some()).unwrap_or("auto").to_string(),
             path: v["path"].as_str().unwrap_or("").to_string(),
+            lang: v["lang"].as_str().filter(|l| *l == "en" || i18n::LANGS.iter().any(|x| x.0 == *l)).unwrap_or("auto").to_string(),
         }
     }
 
     fn save(&self) {
         if let Some(p) = Self::path() {
             let _ = std::fs::create_dir_all(p.parent().unwrap());
-            let _ = std::fs::write(p, serde_json::json!({ "dark": self.dark, "refresh": self.refresh, "zoom": self.zoom, "engine": self.engine, "path": self.path, "check_updates": self.check_updates }).to_string());
+            let _ = std::fs::write(p, serde_json::json!({ "dark": self.dark, "refresh": self.refresh, "zoom": self.zoom, "engine": self.engine, "path": self.path, "check_updates": self.check_updates, "lang": self.lang }).to_string());
         }
     }
 }
@@ -206,6 +210,7 @@ fn apply_theme(ctx: &egui::Context, dark: bool) {
 impl App {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let cfg = Settings::load();
+        i18n::set(&cfg.lang);
         apply_theme(&cc.egui_ctx, cfg.dark);
         cc.egui_ctx.set_zoom_factor(cfg.zoom);
         let (tx, rx) = channel();
@@ -650,6 +655,20 @@ impl App {
                     if ui.selectable_label((self.cfg.zoom - z).abs() < 0.01, format!("{}%", (z * 100.0).round())).clicked() { set_zoom = Some(z); }
                 }
             });
+            // Shown once there is a language besides English to pick.
+            if !i18n::LANGS.is_empty() {
+                ui.horizontal(|ui| {
+                    ui.label("Language");
+                    let choices = [("auto", "Automatic"), ("en", "English")].into_iter().chain(i18n::LANGS.iter().map(|l| (l.0, l.1)));
+                    for (code, name) in choices {
+                        if ui.selectable_label(self.cfg.lang == code, name).clicked() && self.cfg.lang != code {
+                            self.cfg.lang = code.into();
+                            i18n::set(code);
+                            changed = true;
+                        }
+                    }
+                });
+            }
         });
 
         section(ui, "Updates", |ui| {
