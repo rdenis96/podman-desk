@@ -768,7 +768,7 @@ impl App {
 
         if let Some((msg, args, done, verb)) = self.confirm.clone() {
             let mut open = true;
-            egui::Window::new(t("Are you sure?")).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).open(&mut open).show(ctx, |ui| {
+            egui::Window::new(t("Are you sure?")).id(egui::Id::unique("confirm")).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).open(&mut open).show(ctx, |ui| {
                 ui.label(msg);
                 ui.horizontal(|ui| {
                     if action(ui, &verb, t("Confirm"), Tone::Danger) { exec = Some((args.clone(), done.clone())); self.confirm = None; }
@@ -779,13 +779,13 @@ impl App {
         }
 
         if let Some((kind, text)) = self.ask.as_mut() {
-            let (title, hint) = match kind {
-                Ask::Pull => (t("Pull image"), "docker.io/library/nginx:latest"),
-                Ask::Volume => (t("New volume"), t("volume name")),
-                Ask::Network => (t("New network"), t("network name")),
+            let (title, hint, key) = match kind {
+                Ask::Pull => (t("Pull image"), "docker.io/library/nginx:latest", "ask-pull"),
+                Ask::Volume => (t("New volume"), t("volume name"), "ask-volume"),
+                Ask::Network => (t("New network"), t("network name"), "ask-network"),
             };
             let (mut open, mut go) = (true, false);
-            egui::Window::new(title).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).open(&mut open).show(ctx, |ui| {
+            egui::Window::new(title).id(egui::Id::unique(key)).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).open(&mut open).show(ctx, |ui| {
                 let r = ui.add(egui::TextEdit::singleline(text).hint_text(hint).desired_width(320.0));
                 r.request_focus();
                 go = action(ui, t("OK"), t("Confirm"), Tone::Primary) || ui.input(|i| i.key_pressed(egui::Key::Enter));
@@ -804,7 +804,7 @@ impl App {
 
         if let Some(f) = self.run.as_mut() {
             let (mut open, mut go) = (true, false);
-            egui::Window::new(t("Run a container")).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).open(&mut open).show(ctx, |ui| {
+            egui::Window::new(t("Run a container")).id(egui::Id::unique("run")).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).open(&mut open).show(ctx, |ui| {
                 egui::Grid::new("runform").num_columns(2).show(ui, |ui| {
                     for (label, val, hint) in [
                         (t("Image"), &mut f.image, "nginx:latest"),
@@ -837,7 +837,7 @@ impl App {
 
         if let Some((m, err)) = self.machine.as_mut() {
             let (mut open, mut go) = (true, false);
-            egui::Window::new(t("New machine")).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).open(&mut open).show(ctx, |ui| {
+            egui::Window::new(t("New machine")).id(egui::Id::unique("new-machine")).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).open(&mut open).show(ctx, |ui| {
                 egui::Grid::new("machineform").num_columns(2).show(ui, |ui| {
                     ui.label(t("Name"));
                     ui.add(egui::TextEdit::singleline(&mut m.name).hint_text("podman-machine-dev").desired_width(240.0));

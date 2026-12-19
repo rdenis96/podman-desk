@@ -249,14 +249,15 @@ pub fn rm_args(ids: &[String]) -> Vec<String> { ["rm", "-f", "-v"].map(String::f
 
 // ---------- containers ----------
 
-/// Compose project (podman or docker label) first, then pod name.
-fn group_of(c: &Value) -> Option<String> {
+/// Compose project (podman or docker label) first, then pod name. Returns (key, label): the key is never translated,
+/// because it names the group's collapsed state in the file eframe saves; the label is what the header shows.
+fn group_of(c: &Value) -> Option<(String, String)> {
     let labels = c.get("Labels")?;
     for k in ["io.podman.compose.project", "com.docker.compose.project"] {
-        if let Some(v) = labels.get(k).and_then(Value::as_str) { return Some(v.to_string()); }
+        if let Some(v) = labels.get(k).and_then(Value::as_str) { return Some((format!("project:{v}"), v.to_string())); }
     }
     let pod = s(c, "PodName");
-    (!pod.is_empty()).then(|| tf!("pod {pod}", pod = pod))
+    (!pod.is_empty()).then(|| (format!("pod:{pod}"), tf!("pod {pod}", pod = pod)))
 }
 
 /// What the filter searches: name, image and published ports (so 5432 finds the database).
@@ -265,36 +266,36 @@ fn container_text(c: &Value) -> String { format!("{} {} {}", first_name(c), s(c,
 pub fn containers(ui: &mut egui::Ui, rows: &[Value], f: &str, state: StateFilter, stats: &Stats, act: &mut Option<Act>) {
     if empty(ui, rows.len(), t("No containers yet."), Some((t("+ Run image"), t("Run a container from an image"), Act::Run(String::new()))), act) { return; }
     let mut order: Vec<String> = vec![];
-    let mut groups: HashMap<String, Vec<&Value>> = HashMap::new();
+    let mut groups: HashMap<String, (String, Vec<&Value>)> = HashMap::new();
     let mut singles: Vec<&Value> = vec![];
     let hits: Vec<&Value> = shown(rows, f, container_text).filter(|c| state.matches(c)).collect();
     // With no text typed, the note names the pill instead.
     if no_match(ui, if f.is_empty() && state != StateFilter::All { state.name() } else { f }, hits.len()) { return; }
     for c in hits {
         match group_of(c) {
-            Some(g) => {
-                if !groups.contains_key(&g) { order.push(g.clone()); }
-                groups.entry(g).or_default().push(c);
+            Some((key, label)) => {
+                if !groups.contains_key(&key) { order.push(key.clone()); }
+                groups.entry(key).or_insert_with(|| (label, vec![])).1.push(c);
             }
             None => singles.push(c),
         }
     }
     for g in &order {
-        let members = &groups[g];
+        let (label, members) = &groups[g];
         // A group of one is just a container; grouping starts at two.
-        if members.len() < 2 { singles.extend(members); } else { group(ui, g, members, stats, act); }
+        if members.len() < 2 { singles.extend(members); } else { group(ui, g, label, members, stats, act); }
     }
     for c in singles { container_row(ui, c, stats, act); }
 }
 
-fn group(ui: &mut egui::Ui, name: &str, members: &[&Value], stats: &Stats, act: &mut Option<Act>) {
+fn group(ui: &mut egui::Ui, key: &str, name: &str, members: &[&Value], stats: &Stats, act: &mut Option<Act>) {
     let ids: Vec<String> = members.iter().map(|c| s(c, "Id").to_string()).collect();
     let running = members.iter().filter(|c| s(c, "State") == "running").count();
     let color = if running == members.len() { GREEN } else if running == 0 { IDLE } else { AMBER };
     let sub = tf!("{n} containers  ·  {running} running", n = members.len(), running = running);
     card_frame(ui).show(ui, |ui| {
         ui.set_width(ui.available_width());
-        let id = ui.make_persistent_id(("group", name));
+        let id = egui::Id::unique(("group", key));
         CollapsingState::load_with_default_open(ui.ctx(), id, false)
             .show_header(ui, |ui| {
                 dot(ui, color);
