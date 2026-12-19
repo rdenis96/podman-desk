@@ -1,0 +1,464 @@
+//! One list view per tab. Every row is a rounded card: status dot, title + subtitle, actions on the right.
+use crate::podman::{ago, first_name, human_size, ports, s, since, Stat};
+use crate::{Act, AMBER, GREEN, RED};
+use eframe::egui::{self, collapsing_header::CollapsingState, Align, Color32, Layout, RichText};
+use serde_json::Value;
+use std::collections::{HashMap, VecDeque};
+
+pub type Stats = HashMap<String, Stat>;
+
+fn stat_of<'a>(stats: &'a Stats, id: &str) -> Option<&'a Stat> { stats.get(short(id)) }
+
+const IDLE: Color32 = Color32::from_rgb(112, 118, 138);
+/// Room kept free on the right of a card for its action buttons.
+const ACTIONS_W: f32 = 340.0;
+
+fn card_frame(ui: &egui::Ui) -> egui::Frame {
+    let dark = ui.visuals().dark_mode;
+    egui::Frame::new()
+        .fill(if dark { Color32::from_rgb(31, 34, 45) } else { Color32::WHITE })
+        .stroke(egui::Stroke::new(1.0, if dark { Color32::from_rgb(48, 52, 68) } else { Color32::from_rgb(224, 227, 238) }))
+        .corner_radius(10)
+        .inner_margin(egui::Margin::symmetric(14, 10))
+}
+
+fn dot(ui: &mut egui::Ui, color: Color32) {
+    let (r, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
+    ui.painter().circle_filled(r.center(), 5.0, color);
+}
+
+type Metrics = Vec<(&'static str, String)>;
+
+fn titles(ui: &mut egui::Ui, title: &str, sub: &str, metrics: &Metrics) {
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 2.0;
+        ui.set_max_width((ui.available_width() - ACTIONS_W).max(140.0));
+        ui.add(egui::Label::new(RichText::new(title).strong().size(14.5)).truncate());
+        if !sub.is_empty() {
+            ui.add(egui::Label::new(RichText::new(sub).weak().size(12.0)).truncate());
+        }
+        if !metrics.is_empty() {
+            // Clip to the title column so a long line never runs under the buttons.
+            let r = egui::Rect::from_min_size(ui.cursor().min, egui::vec2(ui.available_width(), 18.0));
+            // Rough width per item; drop the last ones rather than cut a value in half.
+            let mut keep = metrics.len();
+            let est = |n: usize| metrics[..n].iter().map(|(k, v)| (k.len() + v.len()) as f32 * 6.3 + 18.0).sum::<f32>();
+            while keep > 2 && est(keep) > r.width() { keep -= 1; }
+            ui.scope_builder(egui::UiBuilder::new().max_rect(r), |ui| {
+                ui.set_clip_rect(r.intersect(ui.clip_rect()));
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    for (i, (k, v)) in metrics[..keep].iter().enumerate() {
+                        if i > 0 { ui.add_space(10.0); }
+                        ui.label(RichText::new(*k).weak().size(11.5));
+                        ui.label(RichText::new(v).size(12.0));
+                    }
+                });
+            });
+        }
+    });
+}
+
+/// Actions are added right-to-left, so list them in reverse of how they should read.
+fn row(ui: &mut egui::Ui, status: Option<Color32>, title: &str, sub: &str, actions: impl FnOnce(&mut egui::Ui)) {
+    row_m(ui, status, title, sub, &vec![], actions);
+}
+
+fn row_m(ui: &mut egui::Ui, status: Option<Color32>, title: &str, sub: &str, metrics: &Metrics, actions: impl FnOnce(&mut egui::Ui)) {
+    card_frame(ui).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal(|ui| {
+            if let Some(c) = status { dot(ui, c); }
+            titles(ui, title, sub, metrics);
+            ui.with_layout(Layout::right_to_left(Align::Center), actions);
+        });
+    });
+}
+
+fn cpu_text(c: f64) -> String { format!("{c:.1}%") }
+
+fn container_metrics(st: &Stat) -> Metrics {
+    vec![
+        ("CPU", cpu_text(st.cpu)),
+        ("Mem", format!("{} ({:.1}%)", human_size(st.mem), st.mem_pct)),
+        ("PIDs", st.pids.to_string()),
+        ("Net in/out", format!("{} / {}", human_size(st.net.0), human_size(st.net.1))),
+        ("Disk r/w", format!("{} / {}", human_size(st.block.0), human_size(st.block.1))),
+    ]
+}
+
+fn sum_metrics(members: &[&Stat]) -> Metrics {
+    let t = totals(members.iter().copied());
+    vec![
+        ("CPU", cpu_text(t.cpu)),
+        ("Mem", human_size(t.mem)),
+        ("PIDs", t.pids.to_string()),
+        ("Net in/out", format!("{} / {}", human_size(t.net.0), human_size(t.net.1))),
+    ]
+}
+
+/// Sum over running containers; used by group headers, the footer and the System page.
+#[derive(Default)]
+pub struct Totals { pub cpu: f64, pub mem: u64, pub mem_limit: u64, pub pids: u64, pub net: (u64, u64), pub block: (u64, u64), pub n: usize }
+
+pub fn totals<'a>(it: impl Iterator<Item = &'a Stat>) -> Totals {
+    it.fold(Totals::default(), |mut t, s| {
+        t.cpu += s.cpu;
+        t.mem += s.mem;
+        t.mem_limit = t.mem_limit.max(s.mem_limit);
+        t.pids += s.pids;
+        t.net = (t.net.0 + s.net.0, t.net.1 + s.net.1);
+        t.block = (t.block.0 + s.block.0, t.block.1 + s.block.1);
+        t.n += 1;
+        t
+    })
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Tone { Neutral, Primary, Danger }
+
+/// Outlined button; Primary is green, Danger red, both tinted on hover like the neutral one.
+pub fn action(ui: &mut egui::Ui, text: &str, tip: &str, tone: Tone) -> bool {
+    ui.scope(|ui| {
+        let dark = ui.visuals().dark_mode;
+        let color = match tone {
+            Tone::Neutral => None,
+            Tone::Primary => Some(if dark { GREEN } else { Color32::from_rgb(22, 140, 80) }),
+            Tone::Danger => Some(if dark { Color32::from_rgb(255, 125, 125) } else { RED }),
+        };
+        if let Some(c) = color {
+            let w = &mut ui.visuals_mut().widgets;
+            for (s, fill, line) in [(&mut w.inactive, 0.10, 0.45), (&mut w.hovered, 0.24, 0.8), (&mut w.active, 0.36, 1.0)] {
+                s.weak_bg_fill = c.gamma_multiply(fill);
+                s.bg_stroke = egui::Stroke::new(1.0, c.gamma_multiply(line));
+                s.fg_stroke = egui::Stroke::new(1.0, c);
+            }
+        }
+        ui.add(egui::Button::new(RichText::new(text).size(12.5)).min_size(egui::vec2(0.0, 26.0))).on_hover_text(tip).clicked()
+    })
+    .inner
+}
+
+fn btn(ui: &mut egui::Ui, text: &str, tip: &str) -> bool { action(ui, text, tip, Tone::Neutral) }
+fn danger(ui: &mut egui::Ui, text: &str, tip: &str) -> bool { action(ui, text, tip, Tone::Danger) }
+fn primary(ui: &mut egui::Ui, text: &str, tip: &str) -> bool { action(ui, text, tip, Tone::Primary) }
+
+/// A titled settings card.
+pub fn section(ui: &mut egui::Ui, title: &str, body: impl FnOnce(&mut egui::Ui)) {
+    ui.label(RichText::new(title.to_uppercase()).weak().small());
+    card_frame(ui).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.spacing_mut().item_spacing.y = 10.0;
+        body(ui);
+    });
+    ui.add_space(10.0);
+}
+
+fn empty(ui: &mut egui::Ui, n: usize) -> bool {
+    if n == 0 {
+        ui.add_space(60.0);
+        ui.vertical_centered(|ui| ui.label(RichText::new("Nothing here yet").weak().size(15.0)));
+    }
+    n == 0
+}
+
+fn short(id: &str) -> &str { &id[..12.min(id.len())] }
+
+fn state_color(state: &str) -> Color32 {
+    match state {
+        "running" => GREEN,
+        "exited" | "stopped" | "created" => IDLE,
+        _ => AMBER,
+    }
+}
+
+fn shown<'a>(rows: &'a [Value], f: &'a str, text: impl Fn(&Value) -> String + 'a) -> impl Iterator<Item = &'a Value> {
+    rows.iter().filter(move |r| f.is_empty() || text(r).to_lowercase().contains(f))
+}
+
+fn strings(v: &[String]) -> impl Iterator<Item = String> + '_ { v.iter().cloned() }
+
+// ---------- containers ----------
+
+/// Compose project (podman or docker label) first, then pod name.
+fn group_of(c: &Value) -> Option<String> {
+    let labels = c.get("Labels")?;
+    for k in ["io.podman.compose.project", "com.docker.compose.project"] {
+        if let Some(v) = labels.get(k).and_then(Value::as_str) { return Some(v.to_string()); }
+    }
+    let pod = s(c, "PodName");
+    (!pod.is_empty()).then(|| format!("pod {pod}"))
+}
+
+pub fn containers(ui: &mut egui::Ui, rows: &[Value], f: &str, stats: &Stats, act: &mut Option<Act>) {
+    if empty(ui, rows.len()) { return; }
+    let mut order: Vec<String> = vec![];
+    let mut groups: HashMap<String, Vec<&Value>> = HashMap::new();
+    let mut singles: Vec<&Value> = vec![];
+    for c in shown(rows, f, |c| format!("{} {}", first_name(c), s(c, "Image"))) {
+        match group_of(c) {
+            Some(g) => {
+                if !groups.contains_key(&g) { order.push(g.clone()); }
+                groups.entry(g).or_default().push(c);
+            }
+            None => singles.push(c),
+        }
+    }
+    for g in &order {
+        let members = &groups[g];
+        // A group of one is just a container; grouping starts at two.
+        if members.len() < 2 { singles.extend(members); } else { group(ui, g, members, stats, act); }
+    }
+    for c in singles { container_row(ui, c, stats, act); }
+}
+
+fn group(ui: &mut egui::Ui, name: &str, members: &[&Value], stats: &Stats, act: &mut Option<Act>) {
+    let ids: Vec<String> = members.iter().map(|c| s(c, "Id").to_string()).collect();
+    let running = members.iter().filter(|c| s(c, "State") == "running").count();
+    let color = if running == members.len() { GREEN } else if running == 0 { IDLE } else { AMBER };
+    let sub = format!("{} containers  ·  {} running", members.len(), running);
+    card_frame(ui).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        let id = ui.make_persistent_id(("group", name));
+        CollapsingState::load_with_default_open(ui.ctx(), id, false)
+            .show_header(ui, |ui| {
+                dot(ui, color);
+                titles(ui, name, &sub, &sum_metrics(&members.iter().filter_map(|c| stat_of(stats, s(c, "Id"))).collect::<Vec<_>>()));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if danger(ui, "Remove all", "Remove every container in this group") {
+                        *act = Some(Act::Confirm(format!("Remove all {} containers in {name}?", ids.len()), ["rm", "-f"].map(String::from).into_iter().chain(strings(&ids)).collect()));
+                    }
+                    if running > 0 && btn(ui, "Stop all", "Stop the running containers") {
+                        *act = Some(Act::Exec(["stop"].map(String::from).into_iter().chain(strings(&ids)).collect()));
+                    }
+                    if running < ids.len() && primary(ui, "Start all", "Start the stopped containers") {
+                        *act = Some(Act::Exec(["start"].map(String::from).into_iter().chain(strings(&ids)).collect()));
+                    }
+                });
+            })
+            .body(|ui| {
+                ui.add_space(6.0);
+                for c in members { container_row(ui, c, stats, act); }
+            });
+    });
+}
+
+fn container_row(ui: &mut egui::Ui, c: &Value, stats: &Stats, act: &mut Option<Act>) {
+    let (id, state, name) = (s(c, "Id").to_string(), s(c, "State"), first_name(c));
+    let mut sub = s(c, "Image").to_string();
+    let p = ports(c);
+    if !p.is_empty() { sub = format!("{sub}  ·  {p}"); }
+    let started = c.get("StartedAt").and_then(Value::as_i64).unwrap_or(0);
+    sub = if state == "running" && started > 0 {
+        format!("{sub}  ·  up {}", since(started))
+    } else {
+        format!("{sub}  ·  created {}", ago(c.get("Created").and_then(Value::as_i64).unwrap_or(0)))
+    };
+    let metrics = if state == "running" { stat_of(stats, &id).map(container_metrics).unwrap_or_default() } else { vec![] };
+    row_m(ui, Some(state_color(state)), &name, &sub, &metrics, |ui| {
+        if danger(ui, "Remove", "Remove container") { *act = Some(Act::Confirm(format!("Remove container {name}?"), vec!["rm".into(), "-f".into(), id.clone()])); }
+        if btn(ui, "Info", "Inspect") { *act = Some(Act::Inspect(name.clone(), vec!["inspect".into(), id.clone()])); }
+        if btn(ui, "Logs", "Show logs") { *act = Some(Act::Logs(id.clone())); }
+        if state == "running" {
+            if btn(ui, "Shell", "Open a shell in this container") { *act = Some(Act::Shell(id.clone())); }
+            if btn(ui, "Restart", "Restart") { *act = Some(Act::Exec(vec!["restart".into(), id.clone()])); }
+            if btn(ui, "Stop", "Stop") { *act = Some(Act::Exec(vec!["stop".into(), id.clone()])); }
+        } else if primary(ui, "Start", "Start") { *act = Some(Act::Exec(vec!["start".into(), id.clone()])); }
+    });
+}
+
+// ---------- other tabs ----------
+
+pub fn images(ui: &mut egui::Ui, rows: &[Value], f: &str, act: &mut Option<Act>) {
+    if empty(ui, rows.len()) { return; }
+    // podman lists an image once per tag; show one row per tag, each image once.
+    let mut seen = std::collections::HashSet::new();
+    let tags: Vec<(&Value, String)> = rows
+        .iter()
+        .filter(|i| seen.insert(s(i, "Id")))
+        .flat_map(|i| {
+            let n: Vec<String> = i.get("Names").and_then(Value::as_array).map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
+            (if n.is_empty() { vec!["<none>".to_string()] } else { n }).into_iter().map(move |name| (i, name))
+        })
+        .filter(|(_, name)| f.is_empty() || name.to_lowercase().contains(f))
+        .collect();
+    for (i, name) in tags {
+        let id = s(i, "Id").to_string();
+        let sub = format!("{}  ·  {}  ·  {}", short(&id), human_size(i.get("Size").and_then(Value::as_u64).unwrap_or(0)), ago(i.get("Created").and_then(Value::as_i64).unwrap_or(0)));
+        // Remove by name when there is one: removing by id would delete every tag of the image.
+        let target = if name == "<none>" { id.clone() } else { name.clone() };
+        row(ui, None, &name, &sub, |ui| {
+            if danger(ui, "Remove", "Remove image") { *act = Some(Act::Confirm(format!("Remove image {name}?"), vec!["rmi".into(), target.clone()])); }
+            if btn(ui, "Info", "Inspect") { *act = Some(Act::Inspect(name.clone(), vec!["image".into(), "inspect".into(), id.clone()])); }
+            if primary(ui, "Run", "Run a container from this image") { *act = Some(Act::Run(target.clone())); }
+        });
+    }
+}
+
+pub fn volumes(ui: &mut egui::Ui, rows: &[Value], f: &str, act: &mut Option<Act>) {
+    if empty(ui, rows.len()) { return; }
+    for v in shown(rows, f, |v| s(v, "Name").to_string()) {
+        let name = s(v, "Name").to_string();
+        row(ui, None, &name, &format!("{}  ·  {}", s(v, "Driver"), s(v, "Mountpoint")), |ui| {
+            if danger(ui, "Remove", "Remove volume") { *act = Some(Act::Confirm(format!("Remove volume {name}? Its data is lost."), vec!["volume".into(), "rm".into(), name.clone()])); }
+        });
+    }
+}
+
+pub fn networks(ui: &mut egui::Ui, rows: &[Value], f: &str, act: &mut Option<Act>) {
+    if empty(ui, rows.len()) { return; }
+    for n in shown(rows, f, |n| s(n, "name").to_string()) {
+        let name = s(n, "name").to_string();
+        let sub = format!("{}  ·  {}", s(n, "driver"), n.pointer("/subnets/0/subnet").and_then(Value::as_str).unwrap_or("no subnet"));
+        row(ui, None, &name, &sub, |ui| {
+            if name != "podman" && danger(ui, "Remove", "Remove network") { *act = Some(Act::Confirm(format!("Remove network {name}?"), vec!["network".into(), "rm".into(), name.clone()])); }
+        });
+    }
+}
+
+pub fn pods(ui: &mut egui::Ui, rows: &[Value], f: &str, act: &mut Option<Act>) {
+    if empty(ui, rows.len()) { return; }
+    for p in shown(rows, f, |p| s(p, "Name").to_string()) {
+        let (id, st, name) = (s(p, "Id").to_string(), s(p, "Status"), s(p, "Name").to_string());
+        let n = p.get("Containers").and_then(Value::as_array).map_or(0, Vec::len);
+        row(ui, Some(if st == "Running" { GREEN } else if st == "Exited" { IDLE } else { AMBER }), &name, &format!("{st}  ·  {n} containers"), |ui| {
+            if danger(ui, "Remove", "Remove pod and its containers") { *act = Some(Act::Confirm(format!("Remove pod {name} and its containers?"), vec!["pod".into(), "rm".into(), "-f".into(), id.clone()])); }
+            if st == "Running" {
+                if btn(ui, "Stop", "Stop") { *act = Some(Act::Exec(vec!["pod".into(), "stop".into(), id.clone()])); }
+            } else if primary(ui, "Start", "Start") { *act = Some(Act::Exec(vec!["pod".into(), "start".into(), id.clone()])); }
+        });
+    }
+}
+
+pub fn machines(ui: &mut egui::Ui, rows: &[Value], act: &mut Option<Act>) {
+    if empty(ui, rows.len()) { return; }
+    for m in rows {
+        let name = s(m, "Name").trim_end_matches('*').to_string();
+        let up = m.get("Running").and_then(Value::as_bool).unwrap_or(false);
+        let bytes = |k| s(m, k).parse::<u64>().unwrap_or(0);
+        let sub = format!("{}  ·  {} CPUs  ·  {} memory  ·  {} disk", s(m, "VMType"), m.get("CPUs").and_then(Value::as_u64).unwrap_or(0), human_size(bytes("Memory")), human_size(bytes("DiskSize")));
+        row(ui, Some(if up { GREEN } else { IDLE }), &name, &sub, |ui| {
+            if up {
+                if danger(ui, "Stop", "Stop the machine (stops all its containers)") { *act = Some(Act::Confirm(format!("Stop machine {name}? Every container in it stops."), vec!["machine".into(), "stop".into(), name.clone()])); }
+            } else if primary(ui, "Start", "Start the machine") { *act = Some(Act::Exec(vec!["machine".into(), "start".into(), name.clone()])); }
+        });
+    }
+}
+
+fn track_color(ui: &egui::Ui) -> Color32 {
+    if ui.visuals().dark_mode { Color32::from_rgb(45, 49, 64) } else { Color32::from_rgb(226, 229, 240) }
+}
+
+fn bar(ui: &mut egui::Ui, frac: f64, color: Color32) {
+    let (r, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 8.0), egui::Sense::hover());
+    ui.painter().rect_filled(r, 4.0, track_color(ui));
+    let mut f = r;
+    f.set_width((r.width() * frac.clamp(0.0, 1.0) as f32).max(if frac > 0.0 { 4.0 } else { 0.0 }));
+    ui.painter().rect_filled(f, 4.0, color);
+}
+
+fn meter(ui: &mut egui::Ui, label: &str, value: &str, frac: f64) {
+    ui.horizontal(|ui| {
+        ui.label(label);
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.label(RichText::new(value).weak()));
+    });
+    bar(ui, frac, if frac > 0.9 { RED } else if frac > 0.7 { AMBER } else { GREEN });
+}
+
+fn spark(ui: &mut egui::Ui, title: &str, now: &str, vals: &[f64], max: f64, color: Color32) {
+    ui.horizontal(|ui| {
+        ui.label(title);
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.label(RichText::new(now).weak()));
+    });
+    let (r, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 46.0), egui::Sense::hover());
+    ui.painter().rect_filled(r, 6.0, track_color(ui));
+    if vals.len() > 1 {
+        let n = (vals.len() - 1) as f32;
+        let pts: Vec<egui::Pos2> = vals.iter().enumerate().map(|(i, v)| {
+            egui::pos2(r.left() + 4.0 + (r.width() - 8.0) * i as f32 / n, r.bottom() - 4.0 - (r.height() - 8.0) * (*v / max).clamp(0.0, 1.0) as f32)
+        }).collect();
+        ui.painter().add(egui::Shape::line(pts, egui::Stroke::new(1.8, color)));
+    }
+}
+
+fn kv(ui: &mut egui::Ui, id: &str, rows: &[(&str, String)]) {
+    egui::Grid::new(id).num_columns(2).spacing([24.0, 6.0]).show(ui, |ui| {
+        for (k, v) in rows {
+            ui.label(RichText::new(*k).weak());
+            ui.label(v);
+            ui.end_row();
+        }
+    });
+}
+
+pub fn system(ui: &mut egui::Ui, data: Option<&Value>, stats: &Stats, hist: &VecDeque<(f64, u64)>, act: &mut Option<Act>) {
+    let Some(d) = data else { ui.label("Loading…"); return; };
+    let host = &d["info"]["host"];
+    let n = |k: &str| host[k].as_u64().unwrap_or(0);
+    let (cores, mem_total, mem_avail, swap_total, swap_free) = (n("cpus").max(1), n("memTotal"), n("memAvailable"), n("swapTotal"), n("swapFree"));
+    let text = |p: &str| d.pointer(p).and_then(Value::as_str).unwrap_or("-").to_string();
+
+    section(ui, "Engine", |ui| {
+        kv(ui, "engine", &[
+            ("Podman", text("/version").replace("podman version ", "")),
+            ("Runtime", format!("{} · cgroups {}", host["ociRuntime"]["name"].as_str().unwrap_or("-"), host["cgroupVersion"].as_str().unwrap_or("-"))),
+            ("System", format!("{} {} · {} · {}", host["distribution"]["distribution"].as_str().unwrap_or(""), host["distribution"]["version"].as_str().unwrap_or(""), host["arch"].as_str().unwrap_or(""), host["kernel"].as_str().unwrap_or(""))),
+            ("Uptime", host["uptime"].as_str().unwrap_or("-").split(" (").next().unwrap_or("-").to_string()),
+            ("Storage", text("/info/store/graphRoot")),
+        ]);
+    });
+
+    section(ui, "Podman VM resources", |ui| {
+        let busy = 100.0 - host["cpuUtilization"]["idlePercent"].as_f64().unwrap_or(100.0);
+        meter(ui, &format!("CPU · {cores} cores"), &format!("{busy:.1}% busy"), busy / 100.0);
+        let used = mem_total.saturating_sub(mem_avail);
+        meter(ui, "Memory", &format!("{} of {}", human_size(used), human_size(mem_total)), used as f64 / mem_total.max(1) as f64);
+        if swap_total > 0 {
+            let su = swap_total.saturating_sub(swap_free);
+            meter(ui, "Swap", &format!("{} of {}", human_size(su), human_size(swap_total)), su as f64 / swap_total as f64);
+        }
+    });
+
+    let t = totals(stats.values());
+    section(ui, "Containers right now", |ui| {
+        kv(ui, "totals", &[
+            ("Running", t.n.to_string()),
+            ("CPU", format!("{:.1}% of {} cores", t.cpu, cores)),
+            ("Memory", format!("{} of {}", human_size(t.mem), human_size(t.mem_limit.max(mem_total)))),
+            ("Processes", t.pids.to_string()),
+            ("Network in / out", format!("{} / {}", human_size(t.net.0), human_size(t.net.1))),
+            ("Disk read / write", format!("{} / {}", human_size(t.block.0), human_size(t.block.1))),
+        ]);
+        let cpu: Vec<f64> = hist.iter().map(|h| h.0).collect();
+        let mem: Vec<f64> = hist.iter().map(|h| h.1 as f64).collect();
+        let cmax = cpu.iter().cloned().fold(10.0, f64::max);
+        let mmax = mem.iter().cloned().fold(64.0e6, f64::max);
+        spark(ui, "CPU history", &format!("{:.1}%", t.cpu), &cpu, cmax, GREEN);
+        spark(ui, "Memory history", &human_size(t.mem), &mem, mmax, Color32::from_rgb(120, 140, 255));
+    });
+
+    section(ui, "Disk usage", |ui| {
+        egui::Grid::new("df").num_columns(4).spacing([28.0, 6.0]).show(ui, |ui| {
+            for h in ["", "In use / total", "Size", "Reclaimable"] { ui.label(RichText::new(h).weak().small()); }
+            ui.end_row();
+            for r in d["df"].as_array().map(Vec::as_slice).unwrap_or(&[]) {
+                ui.label(s(r, "Type"));
+                ui.label(format!("{} / {}", r["Active"], r["Total"]));
+                ui.label(human_size(r["RawSize"].as_u64().unwrap_or(0)));
+                ui.label(s(r, "Reclaimable"));
+                ui.end_row();
+            }
+        });
+    });
+
+    ui.label(RichText::new("CLEAN UP").weak().small());
+    for (label, msg, args) in [
+        ("Remove stopped containers", "Remove all stopped containers?", vec!["container", "prune", "-f"]),
+        ("Remove unused images", "Remove all unused images?", vec!["image", "prune", "-a", "-f"]),
+        ("Remove unused volumes", "Remove all unused volumes? Their data is lost.", vec!["volume", "prune", "-f"]),
+    ] {
+        row(ui, None, label, "", |ui| {
+            if danger(ui, "Clean up", label) { *act = Some(Act::Confirm(msg.into(), args.iter().map(|a| a.to_string()).collect())); }
+        });
+    }
+}

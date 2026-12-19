@@ -1,0 +1,608 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+mod podman;
+mod views;
+
+use eframe::egui::{self, Color32, RichText};
+use podman::{human_size, s, Stat};
+use views::*;
+use serde_json::Value;
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::mpsc::{channel, Receiver, Sender},
+    time::{Duration, Instant},
+};
+
+const GREEN: Color32 = Color32::from_rgb(52, 199, 120);
+const RED: Color32 = Color32::from_rgb(240, 90, 90);
+const AMBER: Color32 = Color32::from_rgb(245, 166, 35);
+
+fn accent(dark: bool) -> Color32 {
+    if dark { Color32::from_rgb(139, 148, 255) } else { Color32::from_rgb(79, 70, 229) }
+}
+
+#[derive(PartialEq, Eq, Hash, Clone, Copy)]
+enum Tab { Containers, Images, Volumes, Networks, Pods, Machines, System, Settings }
+
+/// Saved to %APPDATA%\PodmanDesk\settings.json on every change.
+#[derive(Clone)]
+struct Settings { dark: bool, refresh: u64, zoom: f32, podman: String }
+
+impl Default for Settings {
+    fn default() -> Self { Self { dark: true, refresh: 3, zoom: 1.0, podman: String::new() } }
+}
+
+impl Settings {
+    fn path() -> Option<std::path::PathBuf> {
+        std::env::var_os("APPDATA").map(|a| std::path::PathBuf::from(a).join("PodmanDesk").join("settings.json"))
+    }
+
+    fn load() -> Self {
+        let d = Self::default();
+        let v: Value = Self::path()
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or(Value::Null);
+        Self {
+            dark: v["dark"].as_bool().unwrap_or(d.dark),
+            refresh: v["refresh"].as_u64().unwrap_or(d.refresh),
+            zoom: v["zoom"].as_f64().map_or(d.zoom, |z| (z as f32).clamp(0.7, 2.0)),
+            podman: v["podman"].as_str().unwrap_or("").to_string(),
+        }
+    }
+
+    fn save(&self) {
+        if let Some(p) = Self::path() {
+            let _ = std::fs::create_dir_all(p.parent().unwrap());
+            let _ = std::fs::write(p, serde_json::json!({ "dark": self.dark, "refresh": self.refresh, "zoom": self.zoom, "podman": self.podman }).to_string());
+        }
+    }
+}
+
+const TABS: [(Tab, &str, &str); 7] = [
+    (Tab::Containers, "", "Containers"),
+    (Tab::Images, "", "Images"),
+    (Tab::Volumes, "", "Volumes"),
+    (Tab::Networks, "", "Networks"),
+    (Tab::Pods, "", "Pods"),
+    (Tab::Machines, "", "Machines"),
+    (Tab::System, "", "System"),
+];
+
+enum Msg {
+    Data(Tab, Result<Value, String>),
+    Stats(Result<Vec<Stat>, String>),
+    Update(Result<podman::Update, String>),
+    Done(Result<String, String>),
+    Text(String, Result<String, String>),
+}
+
+/// What a row asked for; applied after drawing so the data stays immutably borrowed while drawing.
+enum Act {
+    Exec(Vec<String>),
+    Confirm(String, Vec<String>),
+    Logs(String),
+    Inspect(String, Vec<String>),
+    Shell(String),
+    Run(String),
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Ask { Pull, Volume, Network }
+
+struct Viewer { title: String, text: String, logs_of: Option<String> }
+
+#[derive(Default)]
+struct RunForm { image: String, name: String, ports: String, env: String, volume: String }
+
+struct App {
+    tab: Tab,
+    data: HashMap<Tab, Value>,
+    filter: String,
+    tx: Sender<Msg>,
+    rx: Receiver<Msg>,
+    last_fetch: Instant,
+    force: bool,
+    fetching: bool,
+    stats_fetching: bool,
+    update: Option<podman::Update>,
+    stats: Stats,
+    hist: VecDeque<(f64, u64)>,
+    busy: usize,
+    status: Option<(bool, String)>,
+    offline: Option<String>,
+    viewer: Option<Viewer>,
+    confirm: Option<(String, Vec<String>)>,
+    run: Option<RunForm>,
+    ask: Option<(Ask, String)>,
+    cfg: Settings,
+    podman_edit: String,
+}
+
+fn rgb(r: u8, g: u8, b: u8) -> Color32 { Color32::from_rgb(r, g, b) }
+
+fn apply_theme(ctx: &egui::Context, dark: bool) {
+    // Pin the theme, otherwise egui follows the OS and ignores the style set below.
+    ctx.set_theme(if dark { egui::Theme::Dark } else { egui::Theme::Light });
+    ctx.global_style_mut(|st| {
+        st.spacing.item_spacing = egui::vec2(8.0, 8.0);
+        st.spacing.button_padding = egui::vec2(11.0, 4.0);
+        let acc = accent(dark);
+        let v = &mut st.visuals;
+        // Palette: layered slates in dark, soft greys in light; buttons are outlined, fill only on hover.
+        let (panel, window, input, text, weak, border, hover, press) = if dark {
+            (rgb(23, 25, 33), rgb(30, 33, 44), rgb(17, 19, 26), rgb(228, 231, 240), rgb(146, 152, 170), rgb(52, 56, 72), rgb(44, 48, 63), rgb(56, 61, 80))
+        } else {
+            (rgb(245, 246, 250), Color32::WHITE, Color32::WHITE, rgb(30, 33, 46), rgb(108, 114, 132), rgb(214, 218, 230), rgb(233, 236, 245), rgb(222, 226, 239))
+        };
+        v.panel_fill = panel;
+        v.window_fill = window;
+        v.extreme_bg_color = input;
+        v.faint_bg_color = hover;
+        v.window_stroke = egui::Stroke::new(1.0, border);
+        v.window_corner_radius = egui::CornerRadius::same(14);
+        v.window_shadow = egui::Shadow { offset: [0, 8], blur: 28, spread: 0, color: Color32::from_black_alpha(if dark { 120 } else { 40 }) };
+        v.selection.bg_fill = acc.gamma_multiply(if dark { 0.32 } else { 0.18 });
+        v.selection.stroke = egui::Stroke::new(1.0, acc);
+        v.hyperlink_color = acc;
+        let r = egui::CornerRadius::same(8);
+        let w = &mut v.widgets;
+        w.noninteractive.bg_stroke = egui::Stroke::new(1.0, border);
+        w.noninteractive.fg_stroke = egui::Stroke::new(1.0, text);
+        for (s, fill) in [(&mut w.inactive, Color32::TRANSPARENT), (&mut w.hovered, hover), (&mut w.active, press)] {
+            s.weak_bg_fill = fill;
+            s.bg_fill = fill;
+            s.bg_stroke = egui::Stroke::new(1.0, border);
+            s.fg_stroke = egui::Stroke::new(1.0, text);
+            s.corner_radius = r;
+            s.expansion = 0.0;
+        }
+        w.noninteractive.corner_radius = r;
+        w.hovered.bg_stroke = egui::Stroke::new(1.0, weak);
+        w.active.bg_stroke = egui::Stroke::new(1.0, acc);
+        v.override_text_color = None;
+    });
+}
+
+impl App {
+    fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        let cfg = Settings::load();
+        podman::set_binary(&cfg.podman);
+        apply_theme(&cc.egui_ctx, cfg.dark);
+        cc.egui_ctx.set_zoom_factor(cfg.zoom);
+        let (tx, rx) = channel();
+        // Once per launch, off the UI thread; failures (offline, rate limit) are silent.
+        let (utx, uctx) = (tx.clone(), cc.egui_ctx.clone());
+        std::thread::spawn(move || {
+            let _ = utx.send(Msg::Update(podman::check_update()));
+            uctx.request_repaint();
+        });
+        Self {
+            update: None,
+            tab: Tab::Containers, data: HashMap::new(), filter: String::new(), tx, rx,
+            last_fetch: Instant::now(), force: true, fetching: false, stats_fetching: false, stats: Stats::new(), hist: VecDeque::new(), busy: 0, status: None,
+            offline: None, viewer: None, confirm: None, run: None, ask: None,
+            podman_edit: cfg.podman.clone(), cfg,
+        }
+    }
+
+    fn fetch(&mut self, ctx: &egui::Context) {
+        self.fetching = true;
+        self.last_fetch = Instant::now();
+        let (tab, tx, ctx) = (self.tab, self.tx.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let r = match tab {
+                Tab::Containers => podman::json(&["ps", "-a", "--format", "json"]),
+                Tab::Images => podman::json(&["images", "--format", "json"]),
+                Tab::Volumes => podman::json(&["volume", "ls", "--format", "json"]),
+                Tab::Networks => podman::json(&["network", "ls", "--format", "json"]),
+                Tab::Pods => podman::json(&["pod", "ps", "--format", "json"]),
+                Tab::Machines => podman::json(&["machine", "list", "--format", "json"]),
+                Tab::System => (|| {
+                    let version = podman::run(&["--version"])?;
+                    let info = podman::json(&["info", "--format", "json"])?;
+                    let df = podman::json(&["system", "df", "--format", "json"])?;
+                    Ok(serde_json::json!({ "version": version, "info": info, "df": df }))
+                })(),
+                Tab::Settings => Ok(Value::Null),
+            };
+            let _ = tx.send(Msg::Data(tab, r));
+            ctx.request_repaint();
+        });
+    }
+
+    fn fetch_stats(&mut self, ctx: &egui::Context) {
+        self.stats_fetching = true;
+        let (tx, ctx) = (self.tx.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let r = podman::json(&["stats", "--no-stream", "--format", "json"]).map(|v| podman::parse_stats(&v));
+            let _ = tx.send(Msg::Stats(r));
+            ctx.request_repaint();
+        });
+    }
+
+    /// Runs a podman command in the background, reports the result, then refreshes.
+    fn exec(&mut self, ctx: &egui::Context, args: Vec<String>) {
+        self.busy += 1;
+        let (tx, ctx) = (self.tx.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let a: Vec<&str> = args.iter().map(String::as_str).collect();
+            let _ = tx.send(Msg::Done(podman::run(&a).map(|_| format!("podman {}  (done)", args.join(" ")))));
+            ctx.request_repaint();
+        });
+    }
+
+    fn view(&mut self, ctx: &egui::Context, title: String, logs_of: Option<String>, args: Vec<String>) {
+        self.viewer = Some(Viewer { title: title.clone(), text: "Loading…".into(), logs_of });
+        let (tx, ctx) = (self.tx.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let a: Vec<&str> = args.iter().map(String::as_str).collect();
+            let is_logs = a[0] == "logs";
+            let r = if is_logs { podman::logs(a[1]) } else { podman::run(&a) };
+            let r = r.map(|t| match serde_json::from_str::<Value>(&t) {
+                Ok(v) if !is_logs => serde_json::to_string_pretty(&v).unwrap_or(t),
+                _ => t,
+            });
+            let _ = tx.send(Msg::Text(title, r));
+            ctx.request_repaint();
+        });
+    }
+
+    fn drain(&mut self) {
+        while let Ok(m) = self.rx.try_recv() {
+            match m {
+                Msg::Data(tab, r) => {
+                    self.fetching = false;
+                    match r {
+                        Ok(v) => { self.offline = None; self.data.insert(tab, v); }
+                        Err(e) => self.offline = Some(e),
+                    }
+                }
+                Msg::Stats(r) => {
+                    self.stats_fetching = false;
+                    // podman errors when nothing runs; that just means no numbers.
+                    self.stats = r.unwrap_or_default().into_iter().map(|s| (s.id.clone(), s)).collect();
+                    let t = totals(self.stats.values());
+                    self.hist.push_back((t.cpu, t.mem));
+                    if self.hist.len() > 120 { self.hist.pop_front(); }
+                }
+                Msg::Update(r) => self.update = r.ok().filter(|u| u.newer),
+                Msg::Done(r) => {
+                    self.busy = self.busy.saturating_sub(1);
+                    self.status = Some(match r { Ok(m) => (true, m), Err(e) => (false, e) });
+                    self.force = true; // refresh right away
+                }
+                Msg::Text(title, r) => {
+                    if let Some(v) = self.viewer.as_mut().filter(|v| v.title == title) {
+                        v.text = r.unwrap_or_else(|e| e);
+                        if v.text.trim().is_empty() { v.text = "(no output)".into(); }
+                    }
+                }
+            }
+        }
+    }
+
+    fn apply(&mut self, ctx: &egui::Context, act: Act) {
+        match act {
+            Act::Exec(a) => self.exec(ctx, a),
+            Act::Confirm(m, a) => self.confirm = Some((m, a)),
+            Act::Logs(id) => self.view(ctx, format!("Logs · {}", &id[..12.min(id.len())]), Some(id.clone()), vec!["logs".into(), id]),
+            Act::Inspect(t, a) => self.view(ctx, format!("Inspect · {t}"), None, a),
+            Act::Shell(id) => podman::open_shell(&id),
+            Act::Run(image) => self.run = Some(RunForm { image, ..Default::default() }),
+        }
+    }
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        self.drain();
+        // Poll only the visible tab, and only while the window is focused: keeps CPU and RAM near zero.
+        let focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
+        let due = self.cfg.refresh > 0 && focused && self.last_fetch.elapsed() >= Duration::from_secs(self.cfg.refresh);
+        if self.tab != Tab::Settings && !self.fetching && (self.force || due || !self.data.contains_key(&self.tab)) {
+            self.force = false;
+            self.fetch(&ctx);
+            if !self.stats_fetching { self.fetch_stats(&ctx); }
+        }
+        ctx.request_repaint_after(Duration::from_secs(1));
+
+        let mut act: Option<Act> = None;
+        let mut switch: Option<Tab> = None;
+        let running = self.data.get(&Tab::Containers).and_then(Value::as_array)
+            .map_or(0, |a| a.iter().filter(|c| s(c, "State") == "running").count());
+
+        let dark = self.cfg.dark;
+        let side = if dark { rgb(17, 19, 26) } else { rgb(236, 238, 245) };
+        let nav = |ui: &mut egui::Ui, t: Tab, label: String, cur: Tab, switch: &mut Option<Tab>| {
+            let on = cur == t;
+            let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 36.0), egui::Sense::click());
+            if on || resp.hovered() {
+                let fill = if on { accent(dark).gamma_multiply(0.2) } else { ui.visuals().widgets.hovered.weak_bg_fill };
+                ui.painter().rect_filled(rect, 8.0, fill);
+            }
+            let color = if on { accent(dark) } else { ui.visuals().text_color() };
+            ui.painter().text(rect.left_center() + egui::vec2(12.0, 0.0), egui::Align2::LEFT_CENTER, label, egui::FontId::proportional(14.5), color);
+            if resp.clicked() { *switch = Some(t); }
+        };
+        egui::Panel::left("nav")
+            .exact_size(200.0)
+            .resizable(false)
+            .frame(egui::Frame::new().fill(side).inner_margin(egui::Margin::symmetric(12, 14)))
+            .show(ui, |ui| {
+                ui.label(RichText::new("Podman Desk").size(20.0).strong().color(accent(dark)));
+                ui.add_space(14.0);
+                for (t, _, name) in TABS {
+                    let label = if t == Tab::Containers && running > 0 { format!("{name}   {running}") } else { name.to_string() };
+                    nav(ui, t, label, self.tab, &mut switch);
+                }
+                ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
+                    nav(ui, Tab::Settings, "Settings".into(), self.tab, &mut switch);
+                });
+            });
+
+        egui::Panel::bottom("status").show(ui, |ui| {
+            ui.horizontal(|ui| {
+                if self.busy > 0 { ui.spinner(); ui.label("Working…"); }
+                match &self.status {
+                    Some((ok, m)) => { ui.add(egui::Label::new(RichText::new(m.lines().next().unwrap_or("")).color(if *ok { GREEN } else { RED })).truncate()); }
+                    None => { ui.label(RichText::new("Ready").weak()); }
+                }
+                let t = totals(self.stats.values());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if t.n == 0 { ui.label(RichText::new("No containers running").weak()); return; }
+                    let cell = |ui: &mut egui::Ui, k: &str, v: String| { ui.label(RichText::new(v).size(12.5)); ui.label(RichText::new(k).weak().size(12.0)); ui.add_space(8.0); };
+                    // Right-to-left: last item added is leftmost.
+                    cell(ui, "disk r/w", format!("{} / {}", human_size(t.block.0), human_size(t.block.1)));
+                    cell(ui, "net in/out", format!("{} / {}", human_size(t.net.0), human_size(t.net.1)));
+                    cell(ui, "procs", t.pids.to_string());
+                    cell(ui, "mem", format!("{} / {}", human_size(t.mem), human_size(t.mem_limit)));
+                    cell(ui, "cpu", format!("{:.1}%", t.cpu));
+                    cell(ui, "running", t.n.to_string());
+                });
+            });
+        });
+
+        let mut dismiss = false;
+        egui::CentralPanel::default().show(ui, |ui| {
+            if let Some(u) = &self.update {
+                egui::Frame::group(ui.style()).fill(AMBER.gamma_multiply(0.15)).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(format!("Podman {} is available (you have {}).", u.latest, u.current)).color(AMBER));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if action(ui, "Later", "Hide until next launch", Tone::Neutral) { dismiss = true; }
+                            if action(ui, "Update", "Runs winget upgrade in a console window", Tone::Primary) { podman::upgrade_cli(); }
+                            if action(ui, "What's new", "Open the release page", Tone::Neutral) { podman::open_url(&u.url); }
+                        });
+                    });
+                });
+                ui.add_space(6.0);
+            }
+            if let Some(e) = &self.offline {
+                egui::Frame::group(ui.style()).fill(RED.gamma_multiply(0.15)).show(ui, |ui| {
+                    ui.label(RichText::new(format!("Podman is not reachable: {}", e.lines().next().unwrap_or(""))).color(RED));
+                    if action(ui, "Start default machine", "podman machine start", Tone::Primary) { act = Some(Act::Exec(vec!["machine".into(), "start".into()])); }
+                });
+            }
+            let title = if self.tab == Tab::Settings { "Settings" } else { TABS.iter().find(|t| t.0 == self.tab).map_or("", |t| t.2) };
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(title).size(24.0).strong());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if self.tab == Tab::Settings { return; }
+                    match self.tab {
+                        Tab::Containers => { if action(ui, "+ Run image", "Run a container from an image", Tone::Primary) { act = Some(Act::Run(String::new())); } }
+                        Tab::Images => { if action(ui, "Pull image", "Download an image", Tone::Primary) { self.ask = Some((Ask::Pull, String::new())); } }
+                        Tab::Volumes => { if action(ui, "+ New volume", "Create a volume", Tone::Primary) { self.ask = Some((Ask::Volume, String::new())); } }
+                        Tab::Networks => { if action(ui, "+ New network", "Create a network", Tone::Primary) { self.ask = Some((Ask::Network, String::new())); } }
+                        _ => {}
+                    }
+                    if action(ui, "Refresh", "Reload this list now", Tone::Neutral) { self.force = true; }
+                    if matches!(self.tab, Tab::Containers | Tab::Images | Tab::Volumes | Tab::Networks | Tab::Pods) {
+                        ui.add(egui::TextEdit::singleline(&mut self.filter).hint_text("Filter…").desired_width(180.0).margin(egui::Margin::symmetric(8, 5)));
+                    }
+                });
+            });
+            ui.add_space(6.0);
+            let f = self.filter.to_lowercase();
+            let rows: &[Value] = self.data.get(&self.tab).and_then(Value::as_array).map_or(&[], Vec::as_slice);
+            if self.tab == Tab::Settings {
+                egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| self.settings_page(ui));
+                return;
+            }
+            egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| match self.tab {
+                Tab::Settings => {}
+                Tab::Containers => containers(ui, rows, &f, &self.stats, &mut act),
+                Tab::Images => images(ui, rows, &f, &mut act),
+                Tab::Volumes => volumes(ui, rows, &f, &mut act),
+                Tab::Networks => networks(ui, rows, &f, &mut act),
+                Tab::Pods => pods(ui, rows, &f, &mut act),
+                Tab::Machines => machines(ui, rows, &mut act),
+                Tab::System => system(ui, self.data.get(&Tab::System), &self.stats, &self.hist, &mut act),
+            });
+        });
+
+        if dismiss { self.update = None; }
+        self.dialogs(&ctx);
+        if let Some(a) = act { self.apply(&ctx, a); }
+        if let Some(t) = switch { self.tab = t; self.filter.clear(); self.force = true; self.fetching = false; }
+    }
+}
+
+impl App {
+    fn settings_page(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        let mut changed = false;
+        let mut reset = false;
+        let mut test = false;
+        let mut set_theme: Option<bool> = None;
+        let mut set_zoom: Option<f32> = None;
+
+        section(ui, "Appearance", |ui| {
+            ui.horizontal(|ui| {
+                ui.label("Theme");
+                for (name, d) in [("Dark", true), ("Light", false)] {
+                    if ui.selectable_label(self.cfg.dark == d, name).clicked() && self.cfg.dark != d { set_theme = Some(d); }
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label("Interface size");
+                for z in [0.9_f32, 1.0, 1.1, 1.25, 1.5] {
+                    if ui.selectable_label((self.cfg.zoom - z).abs() < 0.01, format!("{}%", (z * 100.0).round())).clicked() { set_zoom = Some(z); }
+                }
+            });
+        });
+
+        section(ui, "Updates", |ui| {
+            ui.horizontal(|ui| {
+                ui.label("Refresh lists every");
+                for (name, secs) in [("Off", 0), ("1 s", 1), ("3 s", 3), ("5 s", 5), ("10 s", 10), ("30 s", 30)] {
+                    if ui.selectable_label(self.cfg.refresh == secs, name).clicked() { self.cfg.refresh = secs; changed = true; }
+                }
+            });
+            ui.label(RichText::new("Only the open tab refreshes, and only while this window is focused. With Off, use the Refresh button.").weak().small());
+        });
+
+        section(ui, "Podman", |ui| {
+            ui.horizontal(|ui| {
+                ui.label("Executable");
+                ui.add(egui::TextEdit::singleline(&mut self.podman_edit).hint_text("podman  (from PATH)").desired_width(300.0).margin(egui::Margin::symmetric(8, 5)));
+                if action(ui, "Apply", "Use this podman executable", Tone::Primary) {
+                    self.cfg.podman = self.podman_edit.trim().to_string();
+                    podman::set_binary(&self.cfg.podman);
+                    changed = true;
+                    test = true;
+                }
+                if action(ui, "Test", "Run podman --version", Tone::Neutral) { test = true; }
+            });
+            ui.label(RichText::new("Leave empty to use podman from your PATH, or give the full path to podman.exe.").weak().small());
+        });
+
+        section(ui, "About", |ui| {
+            ui.label(format!("Podman Desk {}", env!("CARGO_PKG_VERSION")));
+            ui.label(RichText::new("A small native front end for the podman command line.").weak().small());
+            ui.add_space(4.0);
+            if let Some(p) = Settings::path() { ui.label(RichText::new(format!("Settings file: {}", p.display())).weak().small()); }
+            if action(ui, "Reset to defaults", "Restore every setting", Tone::Danger) { reset = true; }
+        });
+
+        if reset {
+            self.cfg = Settings::default();
+            self.podman_edit.clear();
+            podman::set_binary("");
+            set_theme = Some(true);
+            set_zoom = Some(1.0);
+            changed = true;
+        }
+        if let Some(d) = set_theme { self.cfg.dark = d; apply_theme(&ctx, d); changed = true; }
+        if let Some(z) = set_zoom { self.cfg.zoom = z; ctx.set_zoom_factor(z); changed = true; }
+        if changed { self.cfg.save(); }
+        if test { self.exec(&ctx, vec!["--version".into()]); }
+    }
+}
+
+impl App {
+    fn dialogs(&mut self, ctx: &egui::Context) {
+        let mut exec: Option<Vec<String>> = None;
+        let mut view: Option<(String, Option<String>, Vec<String>)> = None;
+
+        if let Some((msg, args)) = self.confirm.clone() {
+            let mut open = true;
+            egui::Window::new("Are you sure?").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).open(&mut open).show(ctx, |ui| {
+                ui.label(msg);
+                ui.horizontal(|ui| {
+                    if action(ui, "Yes, do it", "Confirm", Tone::Danger) { exec = Some(args.clone()); self.confirm = None; }
+                    if action(ui, "Cancel", "Close without doing anything", Tone::Neutral) { self.confirm = None; }
+                });
+            });
+            if !open { self.confirm = None; }
+        }
+
+        if let Some((kind, text)) = self.ask.as_mut() {
+            let (title, hint) = match kind {
+                Ask::Pull => ("Pull image", "docker.io/library/nginx:latest"),
+                Ask::Volume => ("New volume", "volume name"),
+                Ask::Network => ("New network", "network name"),
+            };
+            let (mut open, mut go) = (true, false);
+            egui::Window::new(title).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).open(&mut open).show(ctx, |ui| {
+                let r = ui.add(egui::TextEdit::singleline(text).hint_text(hint).desired_width(320.0));
+                r.request_focus();
+                go = action(ui, "OK", "Confirm", Tone::Primary) || ui.input(|i| i.key_pressed(egui::Key::Enter));
+            });
+            if go && !text.trim().is_empty() {
+                let t = text.trim().to_string();
+                exec = Some(match kind {
+                    Ask::Pull => vec!["pull".into(), t],
+                    Ask::Volume => vec!["volume".into(), "create".into(), t],
+                    Ask::Network => vec!["network".into(), "create".into(), t],
+                });
+                open = false;
+            }
+            if !open { self.ask = None; }
+        }
+
+        if let Some(f) = self.run.as_mut() {
+            let (mut open, mut go) = (true, false);
+            egui::Window::new("Run a container").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).open(&mut open).show(ctx, |ui| {
+                egui::Grid::new("runform").num_columns(2).show(ui, |ui| {
+                    for (label, val, hint) in [
+                        ("Image", &mut f.image, "nginx:latest"),
+                        ("Name", &mut f.name, "optional"),
+                        ("Ports", &mut f.ports, "8080:80, 5432:5432"),
+                        ("Env", &mut f.env, "KEY=value, OTHER=1"),
+                        ("Volume", &mut f.volume, "myvol:/data"),
+                    ] {
+                        ui.label(label);
+                        ui.add(egui::TextEdit::singleline(val).hint_text(hint).desired_width(300.0));
+                        ui.end_row();
+                    }
+                });
+                go = action(ui, "Run", "Start the container", Tone::Primary);
+            });
+            if go && !f.image.trim().is_empty() {
+                let mut a: Vec<String> = vec!["run".into(), "-d".into()];
+                if !f.name.trim().is_empty() { a.extend(["--name".into(), f.name.trim().into()]); }
+                for (flag, list) in [("-p", &f.ports), ("-e", &f.env), ("-v", &f.volume)] {
+                    for item in list.split(',').map(str::trim).filter(|x| !x.is_empty()) {
+                        a.extend([flag.to_string(), item.to_string()]);
+                    }
+                }
+                a.push(f.image.trim().into());
+                exec = Some(a);
+                open = false;
+            }
+            if !open { self.run = None; }
+        }
+
+        if let Some(v) = self.viewer.as_mut() {
+            let mut open = true;
+            let mut reload = false;
+            egui::Window::new(v.title.clone()).open(&mut open).default_size([760.0, 460.0]).show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    if v.logs_of.is_some() && action(ui, "Refresh", "Reload the logs", Tone::Neutral) { reload = true; }
+                    if action(ui, "Copy", "Copy to the clipboard", Tone::Neutral) { ui.ctx().copy_text(v.text.clone()); }
+                });
+                egui::ScrollArea::both().stick_to_bottom(v.logs_of.is_some()).auto_shrink(false).show(ui, |ui| {
+                    ui.add(egui::Label::new(RichText::new(&v.text).monospace().size(12.5)).selectable(true));
+                });
+            });
+            if reload { if let Some(id) = v.logs_of.clone() { view = Some((v.title.clone(), Some(id.clone()), vec!["logs".into(), id])); } }
+            if !open { self.viewer = None; }
+        }
+
+        if let Some(a) = exec { self.exec(ctx, a); }
+        if let Some((t, l, a)) = view { self.view(ctx, t, l, a); }
+    }
+}
+
+fn main() -> eframe::Result {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("Podman Desk")
+            .with_inner_size([1100.0, 700.0])
+            .with_min_inner_size([760.0, 480.0]),
+        ..Default::default()
+    };
+    eframe::run_native("Podman Desk", options, Box::new(|cc| Ok(Box::new(App::new(cc)))))
+}
