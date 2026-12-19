@@ -58,6 +58,11 @@ fn secs_up(status: &str) -> Option<i64> {
     Some(n * per)
 }
 
+/// "Exited (137) 3 hours ago" -> 137. Anything else (running, "Created") -> 0, like Podman's own ExitCode.
+fn exit_code_of(status: &str) -> i64 {
+    status.strip_prefix("Exited (").and_then(|r| r.split_once(')')).and_then(|(n, _)| n.parse().ok()).unwrap_or(0)
+}
+
 /// nerdctl has no State column; the Status text says the same thing.
 fn state_of(status: &str) -> String {
     let l = status.to_lowercase();
@@ -94,7 +99,7 @@ fn container(r: &Value) -> Value {
     let name = s(r, "Names").split(',').next().unwrap_or("").trim_start_matches('/');
     json!({
         "Id": s(r, "ID"), "Names": [name], "Image": s(r, "Image"), "State": state,
-        "Created": parse_time(s(r, "CreatedAt")), "StartedAt": started,
+        "Created": parse_time(s(r, "CreatedAt")), "StartedAt": started, "ExitCode": exit_code_of(status),
         "Ports": ports_of(s(r, "Ports")), "Labels": labels_of(s(r, "Labels")),
     })
 }
@@ -209,6 +214,7 @@ mod tests {
         assert_eq!(secs_up("Up 2 days"), Some(172_800));
         assert_eq!(secs_up("Exited (0) 3 hours ago"), None);
         assert_eq!(state_of("Exited (0) 3 hours ago"), "exited");
+        assert_eq!((exit_code_of("Exited (137) 3 hours ago"), exit_code_of("Exited (1) 2 seconds ago"), exit_code_of("Up 3 hours"), exit_code_of("Created")), (137, 1, 0, 0));
         assert_eq!(state_of("Up 5 minutes (Paused)"), "paused");
     }
 
@@ -217,6 +223,7 @@ mod tests {
         let c = container(&serde_json::from_str(PS).unwrap());
         assert_eq!(c["Names"][0], "food-tracker-collector");
         assert_eq!(c["State"], "running");
+        assert_eq!(c["ExitCode"], 0);
         assert_eq!(c["Labels"]["com.docker.compose.project"], "foodtracker");
         assert_eq!(crate::podman::ports(&c), "5432:5432"); // IPv4 and IPv6 rows merged
         assert_eq!(c["Created"], 1_797_672_833);

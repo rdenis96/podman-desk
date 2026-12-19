@@ -842,6 +842,7 @@ mod fake_engine {
         assert!(query(&["--version"]).unwrap().starts_with("Docker version 29"));
         let c = rows(&["ps", "-a", "--format", "json"]);
         assert_eq!((first_name(&c[0]), s(&c[0], "State")), ("demo-tender-done".into(), "exited"));
+        assert_eq!(c[0]["ExitCode"], 0, "parsed from \"Exited (0) ...\"");
         let web = &c[1];
         assert_eq!((s(web, "State"), web["Labels"]["com.docker.compose.project"].as_str()), ("running", Some("demo-tender")));
         // Docker 29 lists each port of a published range on its own, with IPv4 and IPv6 rows.
@@ -873,6 +874,7 @@ mod fake_engine {
         use_fake(Engine::Nerdctl);
         let c = rows(&["ps", "-a", "--format", "json"]);
         assert_eq!((s(&c[0], "State"), s(&c[1], "State")), ("exited", "running"), "state read from Status (a bare \"Up\")");
+        assert_eq!(c[0]["ExitCode"], 0);
         assert_eq!(ports(&c[1]), "15453:53/udp, 18190-18192:80-82", "nerdctl prints ranges collapsed");
         assert_eq!(rows(&["images", "--format", "json"]).len(), 1);
         let n = rows(&["network", "ls", "--format", "json"]);
@@ -892,6 +894,7 @@ mod fake_engine {
         let web = c.iter().find(|c| first_name(c) == "demo-tender-web").unwrap();
         assert_eq!(ports(web), "18290-18292:80-82, 15553:53/udp");
         assert_eq!(c.iter().filter(|c| s(c, "PodName") == "demo-tender-pod").count(), 2);
+        assert!(c.iter().all(|c| c["ExitCode"].is_i64()), "podman reports ExitCode itself");
         assert_eq!(s(&rows(&["pod", "ps", "--format", "json"])[0], "Name"), "demo-tender-pod");
         assert_eq!(s(&rows(&["machine", "list", "--format", "json"])[0], "VMType"), "wsl");
         assert_eq!(parse_stats(&json(&["stats", "--no-stream", "--format", "json"]).unwrap()).len(), 3);

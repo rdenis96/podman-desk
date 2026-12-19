@@ -174,8 +174,17 @@ fn no_match(ui: &mut egui::Ui, f: &str, n: usize) -> bool {
 
 fn short(id: &str) -> &str { &id[..12.min(id.len())] }
 
-fn state_color(state: &str) -> Color32 {
-    match state {
+/// Exit code of an exited container; None while it runs or was never started.
+fn exit_code(c: &Value) -> Option<i64> {
+    (s(c, "State") == "exited").then(|| c.get("ExitCode").and_then(Value::as_i64).unwrap_or(0))
+}
+
+/// Failed = exited with a code other than 0 or the stop/kill signals (137 = SIGKILL, 143 = SIGTERM).
+fn failed(c: &Value) -> bool { exit_code(c).is_some_and(|x| ![0, 137, 143].contains(&x)) }
+
+fn state_color(c: &Value) -> Color32 {
+    if failed(c) { return RED; }
+    match s(c, "State") {
         "running" => GREEN,
         "exited" | "stopped" | "created" => IDLE,
         _ => AMBER,
@@ -264,13 +273,14 @@ fn container_row(ui: &mut egui::Ui, c: &Value, stats: &Stats, act: &mut Option<A
     let p = ports(c);
     if !p.is_empty() { sub = format!("{sub}  ·  {p}"); }
     let started = c.get("StartedAt").and_then(Value::as_i64).unwrap_or(0);
+    if let Some(code) = exit_code(c) { sub = tf!("Exited ({code})  ·  {sub}", code = code, sub = sub); }
     sub = if state == "running" && started > 0 {
         tf!("{sub}  ·  up {time}", sub = sub, time = since(started))
     } else {
         tf!("{sub}  ·  created {time}", sub = sub, time = ago(c.get("Created").and_then(Value::as_i64).unwrap_or(0)))
     };
     let metrics = if state == "running" { stat_of(stats, &id).map(container_metrics).unwrap_or_default() } else { vec![] };
-    row_m(ui, Some(state_color(state)), &name, &sub, &metrics, |ui| {
+    row_m(ui, Some(state_color(c)), &name, &sub, &metrics, |ui| {
         if danger(ui, t("Remove"), t("Remove container")) { *act = Some(Act::Confirm(tf!("Remove container {name}? Its anonymous volumes go too; named volumes stay.", name = name), rm_args(std::slice::from_ref(&id)))); }
         if btn(ui, t("Info"), t("Inspect")) { *act = Some(Act::Inspect(name.clone(), vec!["inspect".into(), id.clone()])); }
         if btn(ui, t("Logs"), t("Show logs")) { *act = Some(Act::Logs(id.clone())); }
@@ -502,5 +512,21 @@ pub fn system(ui: &mut egui::Ui, data: Option<&Value>, stats: &Stats, hist: &Vec
         row(ui, None, label, "", |ui| {
             if danger(ui, t("Clean up"), label) { *act = Some(Act::Confirm(msg.into(), args.iter().map(|a| a.to_string()).collect())); }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn exit_code_colour_rule() {
+        let c = |state: &str, code: i64| json!({ "State": state, "ExitCode": code });
+        for code in [0, 137, 143] { assert!(!failed(&c("exited", code)) && state_color(&c("exited", code)) == IDLE, "{code}"); }
+        for code in [1, 2, 126, 255] { assert!(failed(&c("exited", code)) && state_color(&c("exited", code)) == RED, "{code}"); }
+        assert_eq!((exit_code(&c("exited", 1)), exit_code(&c("running", 1))), (Some(1), None));
+        assert!(!failed(&c("running", 1)));
+        assert_eq!(exit_code(&json!({ "State": "exited" })), Some(0));
     }
 }
