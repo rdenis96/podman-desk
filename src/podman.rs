@@ -141,6 +141,13 @@ fn wsl_distro(w: &[&str]) -> Option<String> {
     (!n.is_empty()).then_some(n)
 }
 
+/// wsl.exe writes its own messages in UTF-16LE (any language); text from a process inside the distro is UTF-8.
+#[cfg(any(test, windows))]
+fn wsl_text(b: &[u8]) -> String {
+    let t = if b.len().is_multiple_of(2) && b.contains(&0) { String::from_utf16_lossy(&b.chunks(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect::<Vec<_>>()) } else { String::from_utf8_lossy(b).into_owned() };
+    t.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}').to_string()
+}
+
 /// Stops the WSL distro behind the CLI. Engine services stop first, so containers shut down cleanly
 /// and keep their restart policy for the next start; then the distro, which also ends Tender's keep-alive.
 pub fn stop_wsl() -> Result<String, String> {
@@ -154,8 +161,7 @@ pub fn stop_wsl() -> Result<String, String> {
         let _ = Command::new("wsl.exe").args(["-d", &d, "-u", "root", "-e", "sh", "-c", services]).creation_flags(0x0800_0000).output();
         let o = Command::new("wsl.exe").args(["--terminate", &d]).creation_flags(0x0800_0000).output().map_err(|e| format!("Cannot run wsl.exe: {e}"))?;
         STARTED.lock().unwrap().clear(); // the next start brings the keep-alive back
-        // wsl.exe writes its own messages in UTF-16.
-        let text = String::from_utf8_lossy(&o.stdout).replace('\0', "").trim().to_string();
+        let text = wsl_text(&o.stdout);
         if o.status.success() { Ok(d) } else { Err(format!("Could not stop WSL distro {d}: {text}")) }
     }
     #[cfg(not(windows))]
@@ -208,8 +214,9 @@ pub fn detect() -> Engine {
     installed.first().copied().unwrap_or(Engine::Podman)
 }
 
-pub fn run(args: &[&str]) -> Result<String, String> {
-    let out = cmd().args(args).output().map_err(|e| format!("{} not found ({e}). Install it ({}) or set its path in Settings", engine().cli(), install_hint()))?;
+fn not_found(e: std::io::Error) -> String { format!("{} not found ({e}). Install it ({}) or set its path in Settings", engine().cli(), install_hint()) }
+
+fn text_of(out: std::process::Output) -> Result<String, String> {
     let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
     if out.status.success() {
         Ok(text)
@@ -219,10 +226,44 @@ pub fn run(args: &[&str]) -> Result<String, String> {
     }
 }
 
+pub fn run(args: &[&str]) -> Result<String, String> {
+    text_of(cmd().args(args).output().map_err(not_found)?)
+}
+
+/// `output()` that gives up after `secs`: the child is killed and None returned. The pipes are drained on threads so a full one cannot stall it.
+fn output_within(c: &mut Command, secs: u64) -> std::io::Result<Option<std::process::Output>> {
+    use std::io::Read;
+    use std::process::Stdio;
+    let mut p = c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    fn drain(r: Option<impl Read + Send + 'static>) -> std::thread::JoinHandle<Vec<u8>> {
+        std::thread::spawn(move || { let mut b = vec![]; if let Some(mut r) = r { let _ = r.read_to_end(&mut b); } b })
+    }
+    let (o, e) = (drain(p.stdout.take()), drain(p.stderr.take()));
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+    let status = loop {
+        if let Some(s) = p.try_wait()? { break s; }
+        if std::time::Instant::now() >= end { let _ = p.kill(); let _ = p.wait(); return Ok(None); }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    };
+    Ok(Some(std::process::Output { status, stdout: o.join().unwrap_or_default(), stderr: e.join().unwrap_or_default() }))
+}
+
+/// `run` for read-only queries (lists, stats, version): a stuck engine becomes an error instead of a refresh that never ends.
+/// Not for user actions: pull or machine init can legitimately take minutes.
+pub fn run_within(args: &[&str], secs: u64) -> Result<String, String> {
+    match output_within(cmd().args(args), secs).map_err(not_found)? {
+        Some(out) => text_of(out),
+        None => Err(format!("{} did not answer within {secs} s", engine().cli())),
+    }
+}
+
+/// How long a list or stats query may take.
+pub fn query(args: &[&str]) -> Result<String, String> { run_within(args, 30) }
+
 /// Podman's own `--format json` for Podman; Docker and nerdctl are asked in their format and translated to the same shapes.
 pub fn json(args: &[&str]) -> Result<Value, String> {
     if engine() != Engine::Podman { return crate::docker::query(args); }
-    let s = run(args)?;
+    let s = query(args)?;
     if s.is_empty() {
         return Ok(Value::Array(vec![]));
     }
@@ -307,7 +348,10 @@ pub fn ports(v: &Value) -> String {
             a.iter()
                 .map(|p| {
                     let g = |k| p.get(k).and_then(Value::as_u64).unwrap_or(0);
-                    format!("{}:{}", g("host_port"), g("container_port"))
+                    let r = g("range").max(1);
+                    let span = |x: u64| if r > 1 { format!("{x}-{}", x + r - 1) } else { x.to_string() };
+                    let proto = match p.get("protocol").and_then(Value::as_str) { None | Some("" | "tcp") => String::new(), Some(x) => format!("/{x}") };
+                    format!("{}:{}{proto}", span(g("host_port")), span(g("container_port")))
                 })
                 .collect::<Vec<_>>()
                 .join(", ")
@@ -426,7 +470,7 @@ pub fn check_update() -> Result<Update, String> {
     #[cfg(windows)]
     if is_wsl() { return wsl_pkg("check", |_| {}).and_then(|l| pkg_update(&l).ok_or_else(|| "unexpected package manager output".into())); }
     let e = engine();
-    let current = run(&["--version"])?;
+    let current = query(&["--version"])?;
     let mut c = Command::new(if cfg!(windows) { "curl.exe" } else { "curl" });
     #[cfg(windows)]
     {
@@ -453,7 +497,10 @@ pub fn open_url(url: &str) {
     let ok = url.starts_with("https://github.com/") && !url.contains(|c: char| c.is_whitespace() || "&|^<>\"%".contains(c));
     if !ok { return; }
     #[cfg(windows)]
-    let _ = Command::new("cmd").args(["/c", "start", "", url]).spawn();
+    {
+        use std::os::windows::process::CommandExt;
+        let _ = Command::new("cmd").args(["/c", "start", "", url]).creation_flags(0x0800_0000).spawn(); // CREATE_NO_WINDOW
+    }
     #[cfg(target_os = "macos")]
     let _ = Command::new("open").arg(url).spawn();
     #[cfg(not(any(windows, target_os = "macos")))]
@@ -594,6 +641,24 @@ mod tests {
         assert_eq!(first_name(&v), "db");
         assert_eq!(ports(&v), "5432:5432");
         assert_eq!(first_name(&serde_json::json!({"Names":null})), "<none>");
+    }
+
+    #[test]
+    fn a_hung_command_is_killed_at_the_deadline() {
+        let mut c = if cfg!(windows) { let mut c = Command::new("ping"); c.args(["-n", "6", "127.0.0.1"]); c } else { let mut c = Command::new("sleep"); c.arg("5"); c };
+        let t = std::time::Instant::now();
+        assert!(output_within(&mut c, 1).unwrap().is_none());
+        assert!(t.elapsed().as_secs() < 3);
+        let mut c = if cfg!(windows) { let mut c = Command::new("cmd"); c.args(["/c", "echo", "hi"]); c } else { let mut c = Command::new("echo"); c.arg("hi"); c };
+        assert_eq!(String::from_utf8_lossy(&output_within(&mut c, 10).unwrap().unwrap().stdout).trim(), "hi");
+    }
+
+    #[test]
+    fn wsl_output_is_decoded() {
+        let utf16: Vec<u8> = "Ошибка: нет\r\n".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        assert_eq!(wsl_text(&utf16), "Ошибка: нет");
+        assert_eq!(wsl_text("Ubuntu-24.04\n".as_bytes()), "Ubuntu-24.04");
+        assert_eq!(wsl_text("é\n".as_bytes()), "é"); // UTF-8 with no zero byte stays UTF-8
     }
 
     #[test]
