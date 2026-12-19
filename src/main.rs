@@ -736,6 +736,7 @@ impl App {
 
         if reset {
             self.cfg = Settings::default();
+            i18n::set(&self.cfg.lang);
             self.path_edit.clear();
             repick = true;
             set_theme = Some(true);
