@@ -2,7 +2,8 @@
 
 [![build](https://github.com/rdenis96/tender/actions/workflows/build.yml/badge.svg)](https://github.com/rdenis96/tender/actions/workflows/build.yml) [![release](https://img.shields.io/github/v/release/rdenis96/tender)](https://github.com/rdenis96/tender/releases/latest) [![license: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-A small, fast, native desktop front end for the **Podman CLI**, for Windows and macOS. No terminal needed, and no Podman Desktop app either: the CLI alone is enough.
+A small, fast, native desktop front end for the **Podman, Docker and nerdctl CLIs**, for Windows and macOS. No terminal needed, and no desktop app either: the CLI alone is enough.
+Docker also covers Docker Desktop, Colima, OrbStack and Rancher Desktop (moby); nerdctl also covers Finch, Rancher Desktop (containerd) and Lima.
 Built with Rust and egui: a single small executable (about 5 MB), roughly 75 MB of memory at idle on Windows, and it only polls while the window is focused.
 
 ![Tender showing containers, grouped by compose project, with live CPU, memory and network use](docs/containers.png)
@@ -12,10 +13,10 @@ Built with Rust and egui: a single small executable (about 5 MB), roughly 75 MB 
 - **Containers**: start, stop, restart, remove, logs (follow and search), shell (bash or sh), inspect, run from an image. Compose projects and pods are grouped and expandable.
 - **Live resource use**: CPU, memory, PIDs, network and disk I/O per container, per group, and as totals in the footer.
 - **Images, volumes, networks, pods**: list, create, pull, remove, inspect.
-- **Machines**: start, stop, create, delete.
+- **Machines** (Podman): start, stop, create, delete. Pods and Machines show only with Podman.
 - **System**: engine and VM details, CPU and memory meters with history, disk usage, clean-up buttons.
-- **Podman update check** on launch (can be turned off in Settings).
-- Dark and light themes, interface size, refresh interval, custom podman path.
+- **CLI update check** on launch (can be turned off in Settings).
+- Dark and light themes, interface size, refresh interval, engine choice (Auto, Podman, Docker, nerdctl), custom CLI path.
 
 <details>
 <summary>More screenshots</summary>
@@ -29,11 +30,11 @@ Built with Rust and egui: a single small executable (about 5 MB), roughly 75 MB 
 ## Requirements
 
 - Windows 10/11, or macOS 11 or newer (Apple Silicon and Intel)
-- The **Podman CLI** installed. Tender finds it on your PATH (and, on macOS, in the Homebrew and official installer folders), or you can set its path in Settings.
-  - Windows: `winget install Podman.CLI`
-  - macOS: `brew install podman`
-- The official Podman Desktop app is **not** needed. Tender just runs `podman` commands for you.
-- A Podman machine (containers run inside a small VM on both systems). Create one from the Machines tab, or run `podman machine init` once.
+- One of these CLIs installed. With the engine set to Auto (the default), Tender uses the first of Podman, Docker and nerdctl that can reach its engine. It finds the CLI on your PATH (and, on macOS, in the Homebrew, official installer and Docker.app folders), or you can set its path in Settings.
+  - **Podman**: Windows `winget install Podman.CLI`, macOS `brew install podman`. You also need a Podman machine (containers run inside a small VM on both systems): create one from the Machines tab, or run `podman machine init` once.
+  - **Docker**: Windows `winget install Docker.DockerCLI`, macOS `brew install docker`, plus an engine to talk to: Docker Desktop, Colima, OrbStack or Rancher Desktop.
+  - **nerdctl**: see [containerd/nerdctl](https://github.com/containerd/nerdctl). For Finch, set the path to `finch` in Settings.
+- No desktop app (Podman Desktop, Docker Desktop's window) is needed. Tender just runs CLI commands for you.
 
 ## Install
 

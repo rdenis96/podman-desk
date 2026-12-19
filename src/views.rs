@@ -1,5 +1,5 @@
 //! One list view per tab. Every row is a rounded card: status dot, title + subtitle, actions on the right.
-use crate::podman::{ago, first_name, human_size, ports, s, since, Stat};
+use crate::podman::{ago, engine, first_name, human_size, ports, s, since, Stat};
 use crate::{Act, AMBER, GREEN, RED};
 use eframe::egui::{self, collapsing_header::CollapsingState, Align, Color32, Layout, RichText};
 use serde_json::Value;
@@ -305,13 +305,16 @@ pub fn volumes(ui: &mut egui::Ui, rows: &[Value], f: &str, act: &mut Option<Act>
     }
 }
 
+/// Networks every engine creates itself and refuses to remove.
+const BUILT_IN_NETWORKS: [&str; 5] = ["podman", "bridge", "host", "none", "nat"];
+
 pub fn networks(ui: &mut egui::Ui, rows: &[Value], f: &str, act: &mut Option<Act>) {
     if empty(ui, rows.len()) { return; }
     for n in shown(rows, f, |n| s(n, "name").to_string()) {
         let name = s(n, "name").to_string();
         let sub = format!("{}  ·  {}", s(n, "driver"), n.pointer("/subnets/0/subnet").and_then(Value::as_str).unwrap_or("no subnet"));
         row(ui, None, &name, &sub, |ui| {
-            if name != "podman" && danger(ui, "Remove", "Remove network") { *act = Some(Act::Confirm(format!("Remove network {name}?"), vec!["network".into(), "rm".into(), name.clone()])); }
+            if !BUILT_IN_NETWORKS.contains(&name.as_str()) && danger(ui, "Remove", "Remove network") { *act = Some(Act::Confirm(format!("Remove network {name}?"), vec!["network".into(), "rm".into(), name.clone()])); }
         });
     }
 }
@@ -401,17 +404,28 @@ pub fn system(ui: &mut egui::Ui, data: Option<&Value>, stats: &Stats, hist: &Vec
     let (cores, mem_total, mem_avail, swap_total, swap_free) = (n("cpus").max(1), n("memTotal"), n("memAvailable"), n("swapTotal"), n("swapFree"));
     let text = |p: &str| d.pointer(p).and_then(Value::as_str).unwrap_or("-").to_string();
 
+    // "podman version 6.2.1", "Docker version 29.1.0, build abc" -> the number part.
+    let version = text("/version");
+    let version = version.split_once(" version ").map_or(version.as_str(), |v| v.1).split(',').next().unwrap_or("").to_string();
+    let uptime = host["uptime"].as_str().map(|u| u.split(" (").next().unwrap_or(u).to_string());
     section(ui, "Engine", |ui| {
-        kv(ui, "engine", &[
-            ("Podman", text("/version").replace("podman version ", "")),
+        let mut rows = vec![
+            (engine().label(), version),
             ("Runtime", format!("{} · cgroups {}", host["ociRuntime"]["name"].as_str().unwrap_or("-"), host["cgroupVersion"].as_str().unwrap_or("-"))),
             ("System", format!("{} {} · {} · {}", host["distribution"]["distribution"].as_str().unwrap_or(""), host["distribution"]["version"].as_str().unwrap_or(""), host["arch"].as_str().unwrap_or(""), host["kernel"].as_str().unwrap_or(""))),
-            ("Uptime", host["uptime"].as_str().unwrap_or("-").split(" (").next().unwrap_or("-").to_string()),
             ("Storage", text("/info/store/graphRoot")),
-        ]);
+        ];
+        if let Some(u) = uptime { rows.insert(3, ("Uptime", u)); }
+        kv(ui, "engine", &rows);
     });
 
-    section(ui, "Podman VM resources", |ui| {
+    // Docker and nerdctl report totals only (no free memory, CPU load or uptime): plain numbers instead of meters.
+    let live = host.get("memAvailable").is_some();
+    section(ui, if live { "Podman VM resources" } else { "Engine resources" }, |ui| {
+        if !live {
+            kv(ui, "res", &[("CPU cores", cores.to_string()), ("Memory", human_size(mem_total))]);
+            return;
+        }
         let busy = 100.0 - host["cpuUtilization"]["idlePercent"].as_f64().unwrap_or(100.0);
         meter(ui, &format!("CPU · {cores} cores"), &format!("{busy:.1}% busy"), busy / 100.0);
         let used = mem_total.saturating_sub(mem_avail);

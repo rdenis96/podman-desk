@@ -10,26 +10,57 @@ pub fn set_binary(path: &str) {
     *BIN.write().unwrap() = path.to_string();
 }
 
-/// Where Homebrew and the official installer put podman. A Mac app started from Finder gets a bare PATH
+/// The container CLIs Tender can drive. Docker and nerdctl (which also covers Finch, Rancher Desktop and Lima)
+/// share one output format, so they share one backend; Podman has its own JSON.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Engine { Podman, Docker, Nerdctl }
+
+static ENGINE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+impl Engine {
+    pub const ALL: [Engine; 3] = [Engine::Podman, Engine::Docker, Engine::Nerdctl];
+    pub fn cli(self) -> &'static str { match self { Engine::Podman => "podman", Engine::Docker => "docker", Engine::Nerdctl => "nerdctl" } }
+    pub fn label(self) -> &'static str { match self { Engine::Podman => "Podman", Engine::Docker => "Docker", Engine::Nerdctl => "nerdctl" } }
+    pub fn from_name(n: &str) -> Option<Engine> { Engine::ALL.into_iter().find(|e| e.cli().eq_ignore_ascii_case(n.trim())) }
+}
+
+pub fn engine() -> Engine {
+    match ENGINE.load(std::sync::atomic::Ordering::Relaxed) { 1 => Engine::Docker, 2 => Engine::Nerdctl, _ => Engine::Podman }
+}
+
+pub fn set_engine(e: Engine) {
+    ENGINE.store(match e { Engine::Podman => 0, Engine::Docker => 1, Engine::Nerdctl => 2 }, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Where Homebrew and the official installers put the CLIs. A Mac app started from Finder gets a bare PATH
 /// (/usr/bin:/bin...) that has none of these, so they are searched explicitly.
 #[cfg(any(test, target_os = "macos"))]
-const MAC_DIRS: [&str; 3] = ["/opt/homebrew/bin", "/usr/local/bin", "/opt/podman/bin"];
+const MAC_DIRS: [&str; 4] = ["/opt/homebrew/bin", "/usr/local/bin", "/opt/podman/bin", "/Applications/Docker.app/Contents/Resources/bin"];
+
+fn default_bin(e: Engine) -> String {
+    #[cfg(target_os = "macos")]
+    if let Some(p) = MAC_DIRS.iter().map(|d| format!("{d}/{}", e.cli())).find(|p| std::path::Path::new(p).exists()) { return p; }
+    e.cli().into()
+}
 
 fn bin() -> String {
     let b = BIN.read().unwrap();
-    if !b.is_empty() { return b.clone(); }
-    #[cfg(target_os = "macos")]
-    if let Some(p) = MAC_DIRS.iter().map(|d| format!("{d}/podman")).find(|p| std::path::Path::new(p).exists()) { return p; }
-    "podman".into()
+    if b.is_empty() { default_bin(engine()) } else { b.clone() }
 }
 
-/// Command for installing podman, shown when it cannot be found.
+/// Command for installing the active CLI, shown when it cannot be found.
 pub fn install_hint() -> &'static str {
-    if cfg!(windows) { "winget install Podman.CLI" } else { "brew install podman" }
+    match (engine(), cfg!(windows)) {
+        (Engine::Podman, true) => "winget install Podman.CLI",
+        (Engine::Podman, false) => "brew install podman",
+        (Engine::Docker, true) => "winget install Docker.DockerCLI, plus Docker Desktop or another engine to talk to",
+        (Engine::Docker, false) => "brew install docker, plus Docker Desktop, Colima or OrbStack to talk to",
+        (Engine::Nerdctl, _) => "see github.com/containerd/nerdctl, or set the path to finch or nerdctl",
+    }
 }
 
-fn cmd() -> Command {
-    let mut c = Command::new(bin());
+fn base(bin: String) -> Command {
+    let mut c = Command::new(bin);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -37,15 +68,34 @@ fn cmd() -> Command {
     }
     #[cfg(target_os = "macos")]
     {
-        // podman starts helpers (vfkit, gvproxy) that live next to it, so give it the same PATH a terminal has.
+        // The CLIs start helpers (vfkit, gvproxy, credential helpers) that live next to them, so give them the same PATH a terminal has.
         let path = std::env::var("PATH").unwrap_or_default();
         c.env("PATH", format!("{}:{path}", MAC_DIRS.join(":")));
     }
     c
 }
 
+fn cmd() -> Command { base(bin()) }
+
+fn works(e: Engine, args: &[&str]) -> bool {
+    base(default_bin(e)).args(args).output().map(|o| o.status.success()).unwrap_or(false)
+}
+
+/// `docker.exe`, `/usr/local/bin/nerdctl`, `finch` (nerdctl-based) -> the engine they speak.
+fn engine_of_path(p: &str) -> Option<Engine> {
+    let stem = std::path::Path::new(p).file_stem()?.to_str()?.to_ascii_lowercase();
+    if stem == "finch" { Some(Engine::Nerdctl) } else { Engine::from_name(&stem) }
+}
+
+/// Picks the engine for "Auto": the one a custom path names, else the first installed CLI that can actually reach its engine, else the first installed one.
+pub fn detect() -> Engine {
+    if let Some(e) = engine_of_path(&BIN.read().unwrap()) { return e; }
+    let installed: Vec<Engine> = Engine::ALL.into_iter().filter(|e| works(*e, &["--version"])).collect();
+    installed.iter().copied().find(|e| works(*e, &["ps"])).or(installed.first().copied()).unwrap_or(Engine::Podman)
+}
+
 pub fn run(args: &[&str]) -> Result<String, String> {
-    let out = cmd().args(args).output().map_err(|e| format!("podman not found ({e}). Install the Podman CLI ({}) or set its path in Settings", install_hint()))?;
+    let out = cmd().args(args).output().map_err(|e| format!("{} not found ({e}). Install it ({}) or set its path in Settings", engine().cli(), install_hint()))?;
     let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
     if out.status.success() {
         Ok(text)
@@ -55,7 +105,9 @@ pub fn run(args: &[&str]) -> Result<String, String> {
     }
 }
 
+/// Podman's own `--format json` for Podman; Docker and nerdctl are asked in their format and translated to the same shapes.
 pub fn json(args: &[&str]) -> Result<Value, String> {
+    if engine() != Engine::Podman { return crate::docker::query(args); }
     let s = run(args)?;
     if s.is_empty() {
         return Ok(Value::Array(vec![]));
@@ -90,7 +142,7 @@ pub fn open_shell(id: &str) -> Result<(), String> {
         let mut c = Command::new(bin());
         c.args(["exec", "-it", id, "sh", "-c", SHELL_PICK]);
         c.creation_flags(0x0000_0010); // CREATE_NEW_CONSOLE; no cmd.exe, so paths with spaces are fine
-        c.spawn().map(|_| ()).map_err(|e| format!("Cannot start podman: {e}"))
+        c.spawn().map(|_| ()).map_err(|e| format!("Cannot start {}: {e}", engine().cli()))
     }
     #[cfg(not(any(windows, target_os = "macos")))]
     { Err("Opening a shell is supported on Windows and macOS only".into()) }
@@ -176,9 +228,15 @@ pub fn parse_version(t: &str) -> Option<(u32, u32, u32)> {
 
 pub struct Update { pub current: String, pub latest: String, pub url: String, pub newer: bool }
 
-/// Compares `podman --version` with the latest GitHub release (curl ships with Windows 10+ and macOS).
+/// Where each CLI publishes releases.
+fn release_repo(e: Engine) -> &'static str {
+    match e { Engine::Podman => "containers/podman", Engine::Docker => "moby/moby", Engine::Nerdctl => "containerd/nerdctl" }
+}
+
+/// Compares `<cli> --version` with the latest GitHub release (curl ships with Windows 10+ and macOS).
 /// Only the release endpoint is contacted; nothing about the machine or containers is sent.
 pub fn check_update() -> Result<Update, String> {
+    let e = engine();
     let current = run(&["--version"])?;
     let mut c = Command::new(if cfg!(windows) { "curl.exe" } else { "curl" });
     #[cfg(windows)]
@@ -187,12 +245,12 @@ pub fn check_update() -> Result<Update, String> {
         c.creation_flags(0x0800_0000);
     }
     let out = c
-        .args(["-sL", "-m", "10", "-H", "User-Agent: tender", "https://api.github.com/repos/containers/podman/releases/latest"])
+        .args(["-sL", "-m", "10", "-H", "User-Agent: tender", &format!("https://api.github.com/repos/{}/releases/latest", release_repo(e))])
         .output()
         .map_err(|e| format!("update check needs curl: {e}"))?;
     let v: Value = serde_json::from_slice(&out.stdout).map_err(|_| "could not reach GitHub to check for updates".to_string())?;
     let tag = v.get("tag_name").and_then(Value::as_str).ok_or("GitHub did not return a release (rate limited or offline)")?;
-    let (cur, new) = (parse_version(&current).ok_or("unknown podman version")?, parse_version(tag).ok_or("unknown release tag")?);
+    let (cur, new) = (parse_version(&current).ok_or("unknown CLI version")?, parse_version(tag).ok_or("unknown release tag")?);
     Ok(Update {
         current: format!("{}.{}.{}", cur.0, cur.1, cur.2),
         latest: format!("{}.{}.{}", new.0, new.1, new.2),
@@ -213,18 +271,33 @@ pub fn open_url(url: &str) {
     let _ = Command::new("xdg-open").arg(url).spawn();
 }
 
-/// Upgrades the Podman CLI (winget on Windows, Homebrew on macOS) in a visible console so progress and errors are seen.
+/// What the Update button does, for its tooltip.
+pub fn upgrade_hint() -> String {
+    if cfg!(windows) && engine() == Engine::Nerdctl { return "Shows how to update in a console window".into(); }
+    if cfg!(windows) { "Runs winget upgrade in a console window".into() } else { format!("Runs brew upgrade {} in Terminal", engine().cli()) }
+}
+
+/// Upgrades the CLI (winget on Windows, Homebrew on macOS) in a visible console so progress and errors are seen.
+/// Docker Desktop and similar apps update from their own menu; this only moves the CLI.
 pub fn upgrade_cli() {
+    let (e, repo) = (engine(), release_repo(engine()));
     #[cfg(windows)]
     {
-        let msg = "winget upgrade --id Podman.CLI --exact || echo Podman was not installed with winget. Update it the way you installed it: https://github.com/containers/podman/releases";
-        let _ = Command::new("cmd").args(["/c", "start", "Update Podman", "cmd", "/k", msg]).spawn();
+        let id = match e { Engine::Podman => "Podman.CLI", Engine::Docker => "Docker.DockerCLI", Engine::Nerdctl => "" };
+        let msg = if id.is_empty() {
+            format!("echo Update {0} the way you installed it: https://github.com/{1}/releases", e.label(), repo)
+        } else {
+            format!("winget upgrade --id {id} --exact || echo {0} was not installed with winget. Update it the way you installed it: https://github.com/{1}/releases", e.label(), repo)
+        };
+        let _ = Command::new("cmd").args(["/c", "start", &format!("Update {}", e.label()), "cmd", "/k", &msg]).spawn();
     }
     #[cfg(target_os = "macos")]
     {
-        let line = format!("export PATH={}:$PATH; brew upgrade podman || echo 'Podman was not installed with Homebrew. Update it the way you installed it: https://github.com/containers/podman/releases'", MAC_DIRS.join(":"));
+        let line = format!("export PATH={dirs}:$PATH; brew upgrade {cli} || echo '{label} was not installed with Homebrew. Update it the way you installed it: https://github.com/{repo}/releases'", dirs = MAC_DIRS.join(":"), cli = e.cli(), label = e.label());
         let _ = mac_terminal(&line);
     }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let _ = (e, repo);
 }
 
 /// One row of `podman stats`; the CLI prints every number as text with units.
@@ -353,6 +426,17 @@ mod tests {
     }
 
     #[test]
+    fn engine_from_path() {
+        assert_eq!(engine_of_path("docker.exe"), Some(Engine::Docker));
+        assert_eq!(engine_of_path("/Applications/Docker.app/Contents/Resources/bin/docker"), Some(Engine::Docker));
+        assert_eq!(engine_of_path("/usr/local/bin/nerdctl"), Some(Engine::Nerdctl));
+        assert_eq!(engine_of_path("/opt/homebrew/bin/finch"), Some(Engine::Nerdctl));
+        assert_eq!(engine_of_path("Podman.EXE"), Some(Engine::Podman));
+        assert_eq!(engine_of_path("/usr/bin/runc"), None);
+        assert_eq!(engine_of_path(""), None);
+    }
+
+    #[test]
     fn logs_interleave_by_time() {
         let o = "2026-12-19T10:00:01Z first\n2026-12-19T10:00:03Z third";
         let e = "2026-12-19T10:00:02Z second-err";
@@ -367,6 +451,8 @@ mod tests {
         assert_eq!(parse_version("v7.0"), Some((7, 0, 0)));
         assert_eq!(parse_version("nothing"), None);
         assert!(parse_version("v6.10.0") > parse_version("6.9.9")); // numeric, not text, order
+        assert_eq!(parse_version("docker-v29.10.2"), Some((29, 10, 2))); // moby/moby release tag
+        assert_eq!(parse_version("Docker version 29.10.0, build 1a2b3c4"), Some((29, 10, 0)));
         open_url("https://example.com/x&calc"); // refused, must not spawn anything
     }
 
