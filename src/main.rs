@@ -871,7 +871,7 @@ impl App {
         if let Some(v) = self.viewer.as_mut() {
             let mut open = true;
             let mut reload = false;
-            egui::Window::new(v.title.clone()).open(&mut open).default_size([760.0, 460.0]).show(ctx, |ui| {
+            egui::Window::new(v.title.clone()).id(egui::Id::unique("viewer")).open(&mut open).default_size([760.0, 460.0]).show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     if v.logs_of.is_some() {
                         if action(ui, t("Refresh"), t("Reload the logs"), Tone::Neutral) { reload = true; }

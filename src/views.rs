@@ -269,8 +269,12 @@ pub fn containers(ui: &mut egui::Ui, rows: &[Value], f: &str, state: StateFilter
     let mut groups: HashMap<String, (String, Vec<&Value>)> = HashMap::new();
     let mut singles: Vec<&Value> = vec![];
     let hits: Vec<&Value> = shown(rows, f, container_text).filter(|c| state.matches(c)).collect();
-    // With no text typed, the note names the pill instead.
-    if no_match(ui, if f.is_empty() && state != StateFilter::All { state.name() } else { f }, hits.len()) { return; }
+    // A pill hides rows too, so the note names it.
+    if hits.is_empty() && state != StateFilter::All {
+        note(ui, &if f.is_empty() { tf!("No containers in “{state}”", state = state.name()) } else { tf!("No containers in “{state}” match “{filter}”", state = state.name(), filter = f) });
+        return;
+    }
+    if no_match(ui, f, hits.len()) { return; }
     for c in hits {
         match group_of(c) {
             Some((key, label)) => {
@@ -305,10 +309,10 @@ fn group(ui: &mut egui::Ui, key: &str, name: &str, members: &[&Value], stats: &S
                         *act = Some(Act::Confirm(tf!("Remove all {n} containers in {name}? Their anonymous volumes go too; named volumes stay.", n = ids.len(), name = name), rm_args(&ids), tf!("Removed {n} containers", n = ids.len()), t("Remove").into()));
                     }
                     if running > 0 && btn(ui, t("Stop all"), t("Stop the running containers")) {
-                        *act = Some(Act::Exec(["stop"].map(String::from).into_iter().chain(strings(&ids)).collect(), tf!("Stopped {n} containers", n = ids.len())));
+                        *act = Some(Act::Exec(["stop"].map(String::from).into_iter().chain(strings(&ids)).collect(), tf!("Stopped {n} containers", n = running)));
                     }
                     if running < ids.len() && primary(ui, t("Start all"), t("Start the stopped containers")) {
-                        *act = Some(Act::Exec(["start"].map(String::from).into_iter().chain(strings(&ids)).collect(), tf!("Started {n} containers", n = ids.len())));
+                        *act = Some(Act::Exec(["start"].map(String::from).into_iter().chain(strings(&ids)).collect(), tf!("Started {n} containers", n = ids.len() - running)));
                     }
                 });
             })
@@ -364,8 +368,9 @@ pub fn images(ui: &mut egui::Ui, rows: &[Value], f: &str, act: &mut Option<Act>)
         let sub = format!("{}  ·  {}  ·  {}", short(&id), human_size(i.get("Size").and_then(Value::as_u64).unwrap_or(0)), ago(i.get("Created").and_then(Value::as_i64).unwrap_or(0)));
         // Remove by name when there is one: removing by id would delete every tag of the image.
         let target = if name == "<none>" { id.clone() } else { name.clone() };
+        let what = if name == "<none>" { short(&id).to_string() } else { name.clone() };
         row(ui, None, &name, &sub, |ui| {
-            if danger(ui, t("Remove"), t("Remove image")) { *act = Some(Act::Confirm(tf!("Remove image {name}?", name = name), vec!["rmi".into(), target.clone()], tf!("Removed image {name}", name = name), t("Remove").into())); }
+            if danger(ui, t("Remove"), t("Remove image")) { *act = Some(Act::Confirm(tf!("Remove image {name}?", name = what), vec!["rmi".into(), target.clone()], tf!("Removed image {name}", name = what), t("Remove").into())); }
             if btn(ui, t("Info"), t("Inspect")) { *act = Some(Act::Inspect(name.clone(), vec!["image".into(), "inspect".into(), id.clone()])); }
             if primary(ui, t("Run"), t("Run a container from this image")) { *act = Some(Act::Run(target.clone())); }
         });
