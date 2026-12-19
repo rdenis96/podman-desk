@@ -293,7 +293,7 @@ pub fn merge_logs(out: &str, err: &str) -> String {
         format!("{secs}.{frac:0<9}{tail}")
     };
     let mut lines: Vec<&str> = out.lines().chain(err.lines()).collect();
-    lines.sort_by_key(ts); // stable: equal stamps keep stdout before stderr
+    lines.sort_by_cached_key(ts); // stable: equal stamps keep stdout before stderr; one key per line
     lines.join("\n")
 }
 
