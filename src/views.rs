@@ -187,6 +187,9 @@ fn shown<'a>(rows: &'a [Value], f: &'a str, text: impl Fn(&Value) -> String + 'a
 
 fn strings(v: &[String]) -> impl Iterator<Item = String> + '_ { v.iter().cloned() }
 
+/// `rm -f -v`: anonymous volumes go with their container, since nothing else could find them by name later. Named volumes are kept.
+pub fn rm_args(ids: &[String]) -> Vec<String> { ["rm", "-f", "-v"].map(String::from).into_iter().chain(strings(ids)).collect() }
+
 // ---------- containers ----------
 
 /// Compose project (podman or docker label) first, then pod name.
@@ -237,7 +240,7 @@ fn group(ui: &mut egui::Ui, name: &str, members: &[&Value], stats: &Stats, act: 
                 titles(ui, name, &sub, &sum_metrics(&members.iter().filter_map(|c| stat_of(stats, s(c, "Id"))).collect::<Vec<_>>()));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if danger(ui, "Remove all", "Remove every container in this group") {
-                        *act = Some(Act::Confirm(format!("Remove all {} containers in {name}?", ids.len()), ["rm", "-f"].map(String::from).into_iter().chain(strings(&ids)).collect()));
+                        *act = Some(Act::Confirm(format!("Remove all {} containers in {name}? Their anonymous volumes go too; named volumes stay.", ids.len()), rm_args(&ids)));
                     }
                     if running > 0 && btn(ui, "Stop all", "Stop the running containers") {
                         *act = Some(Act::Exec(["stop"].map(String::from).into_iter().chain(strings(&ids)).collect()));
@@ -267,7 +270,7 @@ fn container_row(ui: &mut egui::Ui, c: &Value, stats: &Stats, act: &mut Option<A
     };
     let metrics = if state == "running" { stat_of(stats, &id).map(container_metrics).unwrap_or_default() } else { vec![] };
     row_m(ui, Some(state_color(state)), &name, &sub, &metrics, |ui| {
-        if danger(ui, "Remove", "Remove container") { *act = Some(Act::Confirm(format!("Remove container {name}?"), vec!["rm".into(), "-f".into(), id.clone()])); }
+        if danger(ui, "Remove", "Remove container") { *act = Some(Act::Confirm(format!("Remove container {name}? Its anonymous volumes go too; named volumes stay."), rm_args(std::slice::from_ref(&id)))); }
         if btn(ui, "Info", "Inspect") { *act = Some(Act::Inspect(name.clone(), vec!["inspect".into(), id.clone()])); }
         if btn(ui, "Logs", "Show logs") { *act = Some(Act::Logs(id.clone())); }
         if state == "running" {
