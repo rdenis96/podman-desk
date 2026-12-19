@@ -44,7 +44,7 @@ fn win_dirs() -> Vec<std::path::PathBuf> {
     let env = |k: &str| std::env::var_os(k).map(std::path::PathBuf::from);
     [
         env("ProgramFiles").map(|p| p.join(r"Docker\Docker\resources\bin")),
-        env("USERPROFILE").map(|p| p.join(r".rd\bin")),
+        env("ProgramFiles").map(|p| p.join(r"Rancher Desktop\resources\resources\win32\bin")),
         env("LOCALAPPDATA").map(|p| p.join(r"Programs\Podman")),
         env("ProgramFiles").map(|p| p.join(r"RedHat\Podman")),
     ].into_iter().flatten().collect()
