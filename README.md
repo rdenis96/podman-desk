@@ -1,7 +1,11 @@
 # Tender
 
+[![build](https://github.com/rdenis96/tender/actions/workflows/build.yml/badge.svg)](https://github.com/rdenis96/tender/actions/workflows/build.yml) [![release](https://img.shields.io/github/v/release/rdenis96/tender)](https://github.com/rdenis96/tender/releases/latest) [![license: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
 A small, fast, native desktop front end for the **Podman CLI**, for Windows and macOS. No terminal needed, and no Podman Desktop app either: the CLI alone is enough.
 Built with Rust and egui: a single small executable (about 5 MB), roughly 75 MB of memory at idle on Windows, and it only polls while the window is focused.
+
+![Tender showing containers, grouped by compose project, with live CPU, memory and network use](docs/containers.png)
 
 ## Features
 
@@ -12,6 +16,15 @@ Built with Rust and egui: a single small executable (about 5 MB), roughly 75 MB 
 - **System**: engine and VM details, CPU and memory meters with history, disk usage, clean-up buttons.
 - **Podman update check** on launch (can be turned off in Settings).
 - Dark and light themes, interface size, refresh interval, custom podman path.
+
+<details>
+<summary>More screenshots</summary>
+
+![System page with VM resources, container totals and history](docs/system.png)
+
+![Light theme](docs/containers-light.png)
+
+</details>
 
 ## Requirements
 

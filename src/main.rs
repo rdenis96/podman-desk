@@ -44,15 +44,9 @@ impl Settings {
         base.map(|b| b.join("Tender").join("settings.json"))
     }
 
-    /// Settings from before the app was renamed (it was called Podman Desk).
-    fn old_path() -> Option<std::path::PathBuf> {
-        if !cfg!(windows) { return None; }
-        std::env::var_os("APPDATA").map(|a| std::path::PathBuf::from(a).join("PodmanDesk").join("settings.json"))
-    }
-
     fn load() -> Self {
         let d = Self::default();
-        let v: Value = Self::path().filter(|p| p.exists()).or_else(Self::old_path)
+        let v: Value = Self::path()
             .and_then(|p| std::fs::read_to_string(p).ok())
             .and_then(|t| serde_json::from_str(&t).ok())
             .unwrap_or(Value::Null);
@@ -139,6 +133,10 @@ struct App {
     ask: Option<(Ask, String)>,
     cfg: Settings,
     podman_edit: String,
+}
+
+fn new_machine_form() -> (podman::NewMachine, String) {
+    (podman::NewMachine { name: String::new(), cpus: 2, mem_mb: 2048, disk_gb: 50, rootful: false, start: false }, String::new())
 }
 
 fn rgb(r: u8, g: u8, b: u8) -> Color32 { Color32::from_rgb(r, g, b) }
@@ -412,6 +410,7 @@ impl eframe::App for App {
             });
         });
         let mut dismiss = false;
+        let mut new_machine = false;
         egui::CentralPanel::default().show(ui, |ui| {
             if let Some(u) = &self.update {
                 egui::Frame::group(ui.style()).fill(AMBER.gamma_multiply(0.15)).show(ui, |ui| {
@@ -428,9 +427,20 @@ impl eframe::App for App {
                 ui.add_space(6.0);
             }
             if let Some(e) = &self.offline {
+                // Two very different first-run problems: no podman at all, or podman with no running machine.
+                let missing = e.starts_with("podman not found");
                 egui::Frame::group(ui.style()).fill(RED.gamma_multiply(0.15)).show(ui, |ui| {
-                    ui.label(RichText::new(format!("Podman is not reachable: {}", e.lines().next().unwrap_or(""))).color(RED));
-                    if action(ui, "Start default machine", "podman machine start", Tone::Primary) { act = Some(Act::Exec(vec!["machine".into(), "start".into()])); }
+                    ui.set_width(ui.available_width());
+                    let msg = if missing { e.clone() } else { format!("Podman is not reachable: {}", e.lines().next().unwrap_or("")) };
+                    ui.label(RichText::new(msg).color(RED));
+                    ui.horizontal(|ui| {
+                        if missing {
+                            if action(ui, "Open Settings", "Set the path to podman", Tone::Neutral) { switch = Some(Tab::Settings); }
+                        } else {
+                            if action(ui, "Start default machine", "podman machine start", Tone::Primary) { act = Some(Act::Exec(vec!["machine".into(), "start".into()])); }
+                            if action(ui, "New machine", "Create a Podman machine", Tone::Neutral) { new_machine = true; }
+                        }
+                    });
                 });
             }
             let title = if self.tab == Tab::Settings { "Settings" } else { TABS.iter().find(|t| t.0 == self.tab).map_or("", |t| t.2) };
@@ -443,11 +453,10 @@ impl eframe::App for App {
                         Tab::Images => { if action(ui, "Pull image", "Download an image", Tone::Primary) { self.ask = Some((Ask::Pull, String::new())); } }
                         Tab::Volumes => { if action(ui, "+ New volume", "Create a volume", Tone::Primary) { self.ask = Some((Ask::Volume, String::new())); } }
                         Tab::Networks => { if action(ui, "+ New network", "Create a network", Tone::Primary) { self.ask = Some((Ask::Network, String::new())); } }
-                        Tab::Machines => {
-                            if action(ui, "+ New machine", "Create a Podman virtual machine", Tone::Primary) {
-                                self.machine = Some((podman::NewMachine { name: String::new(), cpus: 2, mem_mb: 2048, disk_gb: 50, rootful: false, start: false }, String::new()));
+                        Tab::Machines
+                            if action(ui, "+ New machine", "Create a Podman virtual machine", Tone::Primary) => {
+                                self.machine = Some(new_machine_form());
                             }
-                        }
                         _ => {}
                     }
                     if action(ui, "Refresh", "Reload this list now", Tone::Neutral) { self.force = true; }
@@ -463,6 +472,7 @@ impl eframe::App for App {
                 egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| self.settings_page(ui));
                 return;
             }
+            if self.offline.is_some() { return; } // do not show stale rows under the error banner
             egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| match self.tab {
                 Tab::Settings => {}
                 Tab::Containers => containers(ui, rows, &f, &self.stats, &mut act),
@@ -476,6 +486,7 @@ impl eframe::App for App {
         });
 
         if dismiss { self.update = None; }
+        if new_machine { self.machine = Some(new_machine_form()); }
         if let Some(t) = details { self.viewer = Some(Viewer::new("Error details".into(), t, None)); }
         self.dialogs(&ctx);
         if let Some(a) = act { self.apply(&ctx, a); }
@@ -540,7 +551,7 @@ impl App {
 
         section(ui, "About", |ui| {
             ui.label(format!("Tender {}", env!("CARGO_PKG_VERSION")));
-            ui.label(RichText::new("A small native front end for the podman command line.").weak().small());
+            ui.label(RichText::new("A small native front end for the Podman CLI.").weak().small());
             ui.add_space(4.0);
             if let Some(p) = Settings::path() { ui.label(RichText::new(format!("Settings file: {}", p.display())).weak().small()); }
             if action(ui, "Reset to defaults", "Restore every setting", Tone::Danger) { reset = true; }
@@ -689,7 +700,7 @@ impl App {
                 });
                 if v.follow && v.logs_of.is_some() && v.last.elapsed() >= Duration::from_secs(2) { reload = true; }
             });
-            if reload { if let Some(id) = v.logs_of.clone() { view = Some((v.title.clone(), Some(id.clone()), vec!["logs".into(), id])); } }
+            if reload && let Some(id) = v.logs_of.clone() { view = Some((v.title.clone(), Some(id.clone()), vec!["logs".into(), id])); }
             if !open { self.viewer = None; }
         }
 
