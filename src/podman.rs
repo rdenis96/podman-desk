@@ -102,6 +102,24 @@ pub fn ports(v: &Value) -> String {
         .unwrap_or_default()
 }
 
+pub struct NewMachine { pub name: String, pub cpus: u32, pub mem_mb: u32, pub disk_gb: u32, pub rootful: bool, pub start: bool }
+
+/// Arguments for `podman machine init`. The name goes straight to the CLI, so it is limited to safe characters.
+pub fn machine_init_args(m: &NewMachine) -> Result<Vec<String>, String> {
+    let name = m.name.trim();
+    if name.is_empty() { return Err("Give the machine a name".into()); }
+    if !name.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c)) || name.starts_with('-') {
+        return Err("Use letters, digits, - _ . only (not starting with -)".into());
+    }
+    if m.cpus == 0 || m.mem_mb < 512 || m.disk_gb == 0 { return Err("Need at least 1 CPU, 512 MB memory and 1 GB disk".into()); }
+    let mut a: Vec<String> = ["machine", "init", "--cpus"].map(String::from).into();
+    a.extend([m.cpus.to_string(), "--memory".into(), m.mem_mb.to_string(), "--disk-size".into(), m.disk_gb.to_string()]);
+    if m.rootful { a.push("--rootful".into()); }
+    if m.start { a.push("--now".into()); }
+    a.push(name.to_string());
+    Ok(a)
+}
+
 /// "podman version 6.2.1" or "v6.3.0" -> (6, 2, 1). Pre-release suffixes are ignored.
 pub fn parse_version(t: &str) -> Option<(u32, u32, u32)> {
     let start = t.find(|c: char| c.is_ascii_digit())?;
@@ -250,6 +268,17 @@ mod tests {
         assert_eq!(first_name(&v), "db");
         assert_eq!(ports(&v), "5432:5432");
         assert_eq!(first_name(&serde_json::json!({"Names":null})), "<none>");
+    }
+
+    #[test]
+    fn machine_init_command() {
+        let m = |name: &str| NewMachine { name: name.into(), cpus: 2, mem_mb: 2048, disk_gb: 50, rootful: true, start: false };
+        assert_eq!(machine_init_args(&m(" dev ")).unwrap().join(" "), "machine init --cpus 2 --memory 2048 --disk-size 50 --rootful dev");
+        assert!(machine_init_args(&m("")).is_err());
+        assert!(machine_init_args(&m("a b")).is_err());
+        assert!(machine_init_args(&m("--now")).is_err());
+        assert!(machine_init_args(&NewMachine { mem_mb: 100, ..m("x") }).is_err());
+        assert!(machine_init_args(&NewMachine { start: true, rootful: false, ..m("x") }).unwrap().ends_with(&["--now".into(), "x".into()]));
     }
 
     #[test]

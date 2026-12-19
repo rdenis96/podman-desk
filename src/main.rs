@@ -122,6 +122,7 @@ struct App {
     viewer: Option<Viewer>,
     confirm: Option<(String, Vec<String>)>,
     run: Option<RunForm>,
+    machine: Option<(podman::NewMachine, String)>,
     ask: Option<(Ask, String)>,
     cfg: Settings,
     podman_edit: String,
@@ -191,7 +192,7 @@ impl App {
             update: None,
             tab: Tab::Containers, data: HashMap::new(), filter: String::new(), tx, rx,
             last_fetch: Instant::now(), force: true, fetching: false, stats_fetching: false, last_stats: Instant::now(), stats: Stats::new(), hist: VecDeque::new(), busy: 0, status: None,
-            offline: None, viewer: None, confirm: None, run: None, ask: None,
+            offline: None, viewer: None, confirm: None, run: None, machine: None, ask: None,
             podman_edit: cfg.podman.clone(), cfg,
         }
     }
@@ -429,6 +430,11 @@ impl eframe::App for App {
                         Tab::Images => { if action(ui, "Pull image", "Download an image", Tone::Primary) { self.ask = Some((Ask::Pull, String::new())); } }
                         Tab::Volumes => { if action(ui, "+ New volume", "Create a volume", Tone::Primary) { self.ask = Some((Ask::Volume, String::new())); } }
                         Tab::Networks => { if action(ui, "+ New network", "Create a network", Tone::Primary) { self.ask = Some((Ask::Network, String::new())); } }
+                        Tab::Machines => {
+                            if action(ui, "+ New machine", "Create a Podman virtual machine", Tone::Primary) {
+                                self.machine = Some((podman::NewMachine { name: String::new(), cpus: 2, mem_mb: 2048, disk_gb: 50, rootful: false, start: false }, String::new()));
+                            }
+                        }
                         _ => {}
                     }
                     if action(ui, "Refresh", "Reload this list now", Tone::Neutral) { self.force = true; }
@@ -613,6 +619,38 @@ impl App {
                 open = false;
             }
             if !open { self.run = None; }
+        }
+
+        if let Some((m, err)) = self.machine.as_mut() {
+            let (mut open, mut go) = (true, false);
+            egui::Window::new("New machine").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).open(&mut open).show(ctx, |ui| {
+                egui::Grid::new("machineform").num_columns(2).show(ui, |ui| {
+                    ui.label("Name");
+                    ui.add(egui::TextEdit::singleline(&mut m.name).hint_text("podman-machine-dev").desired_width(240.0));
+                    ui.end_row();
+                    ui.label("CPUs");
+                    ui.add(egui::DragValue::new(&mut m.cpus).range(1..=64));
+                    ui.end_row();
+                    ui.label("Memory (MB)");
+                    ui.add(egui::DragValue::new(&mut m.mem_mb).range(512..=262144).speed(64));
+                    ui.end_row();
+                    ui.label("Disk (GB)");
+                    ui.add(egui::DragValue::new(&mut m.disk_gb).range(1..=4096));
+                    ui.end_row();
+                });
+                ui.checkbox(&mut m.rootful, "Rootful (can use ports below 1024)");
+                ui.checkbox(&mut m.start, "Start it after creating");
+                ui.label(RichText::new("Creating downloads the machine image the first time and can take minutes.\nOn WSL only one machine runs at a time, so starting this one stops the others.").weak().small());
+                if !err.is_empty() { ui.label(RichText::new(err.as_str()).color(RED)); }
+                go = action(ui, "Create", "Create the machine", Tone::Primary);
+            });
+            if go {
+                match podman::machine_init_args(m) {
+                    Ok(a) => { exec = Some(a); open = false; }
+                    Err(e) => *err = e,
+                }
+            }
+            if !open { self.machine = None; }
         }
 
         if let Some(v) = self.viewer.as_mut() {

@@ -338,6 +338,9 @@ pub fn machines(ui: &mut egui::Ui, rows: &[Value], act: &mut Option<Act>) {
         let bytes = |k| s(m, k).parse::<u64>().unwrap_or(0);
         let sub = format!("{}  ·  {} CPUs  ·  {} memory  ·  {} disk", s(m, "VMType"), m.get("CPUs").and_then(Value::as_u64).unwrap_or(0), human_size(bytes("Memory")), human_size(bytes("DiskSize")));
         row(ui, Some(if up { GREEN } else { IDLE }), &name, &sub, |ui| {
+            if danger(ui, "Delete", "Delete the machine and everything inside it") {
+                *act = Some(Act::Confirm(format!("Delete machine {name}? Every container, image and volume inside it is lost for good."), vec!["machine".into(), "rm".into(), "-f".into(), name.clone()]));
+            }
             if up {
                 if danger(ui, "Stop", "Stop the machine (stops all its containers)") { *act = Some(Act::Confirm(format!("Stop machine {name}? Every container in it stops."), vec!["machine".into(), "stop".into(), name.clone()])); }
             } else if primary(ui, "Start", "Start the machine") { *act = Some(Act::Exec(vec!["machine".into(), "start".into(), name.clone()])); }
