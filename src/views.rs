@@ -124,7 +124,7 @@ pub fn action(ui: &mut egui::Ui, text: &str, tip: &str, tone: Tone) -> bool {
         let color = match tone {
             Tone::Neutral => None,
             Tone::Primary => Some(if dark { GREEN } else { Color32::from_rgb(22, 140, 80) }),
-            Tone::Danger => Some(if dark { Color32::from_rgb(255, 125, 125) } else { RED }),
+            Tone::Danger => Some(if dark { Color32::from_rgb(255, 125, 125) } else { Color32::from_rgb(190, 30, 45) }),
         };
         if let Some(c) = color {
             let w = &mut ui.visuals_mut().widgets;

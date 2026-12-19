@@ -1,6 +1,6 @@
 [package]
 name = "tender"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 description = "A small native Windows and macOS front end for the Podman CLI (the Podman Desktop app is not needed)"
 license = "MIT"
