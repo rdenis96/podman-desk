@@ -227,7 +227,13 @@ fn text_of(out: std::process::Output) -> Result<String, String> {
 }
 
 pub fn run(args: &[&str]) -> Result<String, String> {
-    text_of(cmd().args(args).output().map_err(not_found)?)
+    let out = cmd().args(args).output().map_err(not_found)?;
+    // nerdctl and Podman exit 0 when `rm -f` removed nothing (nerdctl puts its error on stderr only); every engine prints what it did remove.
+    if args.first() == Some(&"rm") && out.status.success() && String::from_utf8_lossy(&out.stdout).trim().is_empty() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if err.is_empty() { "Nothing was removed: the container is already gone".into() } else { err });
+    }
+    text_of(out)
 }
 
 /// `output()` that gives up after `secs`: the child is killed and None returned. The pipes are drained on threads so a full one cannot stall it.
@@ -857,8 +863,8 @@ mod fake_engine {
         assert_eq!((n[0]["subnets"][0]["subnet"].as_str(), n[1]["subnets"][0]["subnet"].as_str()), (Some("10.4.1.0/24"), Some("10.4.0.0/24")));
         assert_eq!(rows(&["system", "df", "--format", "json"]).len(), 4, "nerdctl 2.4 has system df; BuildKit warnings go to stderr");
         assert_eq!(parse_stats(&json(&["stats", "--no-stream", "--format", "json"]).unwrap())[0].id, "6f2715e9e867");
-        // nerdctl and Podman exit 0 for `rm -f` of a missing container, so it reads as done.
-        assert_eq!(run(&["rm", "-f", "-v", "missing"]), Ok(String::new()));
+        // nerdctl exits 0 with empty stdout for `rm -f` of a missing container: that is reported, not shown as done.
+        assert_eq!(run(&["rm", "-f", "-v", "missing"]).unwrap_err(), "Nothing was removed: the container is already gone");
     }
 
     #[test]
