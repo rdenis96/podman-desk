@@ -417,6 +417,7 @@ pub fn system(ui: &mut egui::Ui, data: Option<&Value>, stats: &Stats, hist: &Vec
         ];
         if let Some(u) = uptime { rows.insert(3, ("Uptime", u)); }
         kv(ui, "engine", &rows);
+        if crate::podman::is_wsl() && danger(ui, "Stop WSL distro", "Stop the distro the engine runs in, and its containers") { *act = Some(Act::StopWsl); }
     });
 
     // Docker and nerdctl report totals only (no free memory, CPU load or uptime): plain numbers instead of meters.
