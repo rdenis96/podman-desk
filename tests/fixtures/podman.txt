@@ -1,17 +1,576 @@
-# Canned podman output for examples/fake_engine.rs. Hand-written in Podman 5's --format json shapes; replace with captured output.
+# Captured from Podman 5.8.10 for Windows (podman-machine-default on WSL) on 2026-12-19. stdout only, as the app reads it.
 > --version
-podman version 5.6.1
+podman version 5.8.10
 > ps -a --format json
-[{"Id":"f00dfeedf00dfeedf00dfeedf00dfeedf00dfeedf00dfeedf00dfeedf00dfeed","Names":["db"],"Image":"docker.io/library/postgres:17","State":"running","Created":1797672833,"StartedAt":1797672840,"Ports":[{"host_ip":"","container_port":5432,"host_port":5432,"range":1,"protocol":"tcp"},{"host_ip":"","container_port":80,"host_port":9000,"range":3,"protocol":"udp"}],"Labels":null,"PodName":"","ExitCode":0}]
+[
+  {
+    "AutoRemove": false,
+    "Command": null,
+    "CreatedAt": "8 seconds ago",
+    "CIDFile": "",
+    "Exited": false,
+    "ExitedAt": -62135596800,
+    "ExitCode": 0,
+    "ExposedPorts": null,
+    "Id": "f9a6e43b3664c0578c2eeb2022914e8c2d93e95a2490aa37234dffdbe925ead7",
+    "Image": "",
+    "ImageID": "",
+    "IsInfra": true,
+    "Labels": null,
+    "Mounts": [],
+    "Names": [
+      "9a2789c181b4-infra"
+    ],
+    "Namespaces": {
+      
+    },
+    "Networks": [],
+    "Pid": 850,
+    "Pod": "9a2789c181b4defc03716b47e3382484bc4c95243fa96bf3f77ff0e1a19ad46d",
+    "PodName": "demo-tender-pod",
+    "Ports": null,
+    "Restarts": 0,
+    "Size": null,
+    "StartedAt": 1797705780,
+    "State": "running",
+    "Status": "Up 6 seconds",
+    "Created": 1797705778
+  },
+  {
+    "AutoRemove": false,
+    "Command": [
+      "sh",
+      "-c",
+      "echo hello; echo oops \u003e\u00262; sleep 900"
+    ],
+    "CreatedAt": "7 seconds ago",
+    "CIDFile": "",
+    "Exited": false,
+    "ExitedAt": -62135596800,
+    "ExitCode": 0,
+    "ExposedPorts": null,
+    "Id": "eecfc8e35da77f00cb8f589d1c68f606a3e8632b5abb99ce88d8a6a9fea949b8",
+    "Image": "docker.io/library/alpine:3.21",
+    "ImageID": "e50d940e9d2c4d81e5b3506b2ed87bfc7e91267b36ff016eb4b4cb21c39a3331",
+    "IsInfra": false,
+    "Labels": {
+      "com.docker.compose.project": "demo-tender"
+    },
+    "Mounts": [
+      "/data"
+    ],
+    "Names": [
+      "demo-tender-web"
+    ],
+    "Namespaces": {
+      
+    },
+    "Networks": [
+      "demo-tender-net"
+    ],
+    "Pid": 828,
+    "Pod": "",
+    "PodName": "",
+    "Ports": [
+      {
+        "host_ip": "",
+        "container_port": 80,
+        "host_port": 18290,
+        "range": 3,
+        "protocol": "tcp"
+      },
+      {
+        "host_ip": "",
+        "container_port": 53,
+        "host_port": 15553,
+        "range": 1,
+        "protocol": "udp"
+      }
+    ],
+    "Restarts": 0,
+    "Size": null,
+    "StartedAt": 1797705779,
+    "State": "running",
+    "Status": "Up 7 seconds",
+    "Created": 1797705779
+  },
+  {
+    "AutoRemove": false,
+    "Command": [
+      "sleep",
+      "900"
+    ],
+    "CreatedAt": "7 seconds ago",
+    "CIDFile": "",
+    "Exited": false,
+    "ExitedAt": -62135596800,
+    "ExitCode": 0,
+    "ExposedPorts": null,
+    "Id": "c06e61e21f3364fff563dc4536de3e61314427eddf257454603d8a280f841af7",
+    "Image": "docker.io/library/alpine:3.21",
+    "ImageID": "e50d940e9d2c4d81e5b3506b2ed87bfc7e91267b36ff016eb4b4cb21c39a3331",
+    "IsInfra": false,
+    "Labels": null,
+    "Mounts": [],
+    "Names": [
+      "demo-tender-inpod"
+    ],
+    "Namespaces": {
+      
+    },
+    "Networks": [],
+    "Pid": 855,
+    "Pod": "9a2789c181b4defc03716b47e3382484bc4c95243fa96bf3f77ff0e1a19ad46d",
+    "PodName": "demo-tender-pod",
+    "Ports": null,
+    "Restarts": 0,
+    "Size": null,
+    "StartedAt": 1797705780,
+    "State": "running",
+    "Status": "Up 6 seconds",
+    "Created": 1797705779
+  },
+  {
+    "AutoRemove": false,
+    "Command": [
+      "true"
+    ],
+    "CreatedAt": "6 seconds ago",
+    "CIDFile": "",
+    "Exited": true,
+    "ExitedAt": 1797705780,
+    "ExitCode": 0,
+    "ExposedPorts": null,
+    "Id": "d613bfe899955ef13ebbf94bf3937af4d58c6a443da85bb68fd2739e99e8b0bf",
+    "Image": "docker.io/library/alpine:3.21",
+    "ImageID": "e50d940e9d2c4d81e5b3506b2ed87bfc7e91267b36ff016eb4b4cb21c39a3331",
+    "IsInfra": false,
+    "Labels": null,
+    "Mounts": [],
+    "Names": [
+      "demo-tender-done"
+    ],
+    "Namespaces": {
+      
+    },
+    "Networks": [],
+    "Pid": 0,
+    "Pod": "",
+    "PodName": "",
+    "Ports": null,
+    "Restarts": 0,
+    "Size": null,
+    "StartedAt": 1797705780,
+    "State": "exited",
+    "Status": "Exited (0) 6 seconds ago",
+    "Created": 1797705780
+  }
+]
 > images --format json
-[{"Id":"aaa","Names":["docker.io/library/postgres:17"],"Size":479000000,"Created":1795000000}]
+[
+    {
+        "Id": "e50d940e9d2c4d81e5b3506b2ed87bfc7e91267b36ff016eb4b4cb21c39a3331",
+        "ParentId": "",
+        "RepoTags": null,
+        "RepoDigests": [
+            "docker.io/library/alpine@sha256:2d8a11041a92082ba21e364dec73559ce44f1de69b60fa68315f6d3774e59117",
+            "docker.io/library/alpine@sha256:bc21487101ae47172509130ee1092cc273a831968d64b617776d1f69c81e42ab",
+            "localhost/demo-tender/alpine@sha256:2d8a11041a92082ba21e364dec73559ce44f1de69b60fa68315f6d3774e59117",
+            "localhost/demo-tender/alpine@sha256:bc21487101ae47172509130ee1092cc273a831968d64b617776d1f69c81e42ab"
+        ],
+        "Size": 8093292,
+        "SharedSize": 0,
+        "VirtualSize": 8093292,
+        "Labels": null,
+        "Containers": 3,
+        "Arch": "amd64",
+        "Digest": "sha256:bc21487101ae47172509130ee1092cc273a831968d64b617776d1f69c81e42ab",
+        "History": [
+            "docker.io/library/alpine:3.21",
+            "localhost/demo-tender/alpine:extra"
+        ],
+        "IsManifestList": false,
+        "Names": [
+            "localhost/demo-tender/alpine:extra",
+            "docker.io/library/alpine:3.21"
+        ],
+        "Os": "linux",
+        "Created": 1793901643,
+        "CreatedAt": "2026-11-05T18:00:43Z"
+    },
+    {
+        "Id": "e50d940e9d2c4d81e5b3506b2ed87bfc7e91267b36ff016eb4b4cb21c39a3331",
+        "ParentId": "",
+        "RepoTags": null,
+        "RepoDigests": [
+            "docker.io/library/alpine@sha256:2d8a11041a92082ba21e364dec73559ce44f1de69b60fa68315f6d3774e59117",
+            "docker.io/library/alpine@sha256:bc21487101ae47172509130ee1092cc273a831968d64b617776d1f69c81e42ab",
+            "localhost/demo-tender/alpine@sha256:2d8a11041a92082ba21e364dec73559ce44f1de69b60fa68315f6d3774e59117",
+            "localhost/demo-tender/alpine@sha256:bc21487101ae47172509130ee1092cc273a831968d64b617776d1f69c81e42ab"
+        ],
+        "Size": 8093292,
+        "SharedSize": 0,
+        "VirtualSize": 8093292,
+        "Labels": null,
+        "Containers": 3,
+        "Arch": "amd64",
+        "Digest": "sha256:bc21487101ae47172509130ee1092cc273a831968d64b617776d1f69c81e42ab",
+        "History": [
+            "docker.io/library/alpine:3.21",
+            "localhost/demo-tender/alpine:extra"
+        ],
+        "IsManifestList": false,
+        "Names": [
+            "localhost/demo-tender/alpine:extra",
+            "docker.io/library/alpine:3.21"
+        ],
+        "Os": "linux",
+        "Created": 1793901643,
+        "CreatedAt": "2026-11-05T18:00:43Z"
+    }
+]
 > volume ls --format json
-[{"Name":"pgdata","Driver":"local","Mountpoint":"/var/lib/containers/storage/volumes/pgdata/_data"}]
+[
+  {
+    "Name": "demo-tender-vol",
+    "Driver": "local",
+    "Mountpoint": "/home/user/.local/share/containers/storage/volumes/demo-tender-vol/_data",
+    "CreatedAt": "2026-12-19T20:42:58.190084833+02:00",
+    "Labels": {
+      
+    },
+    "Scope": "local",
+    "Options": {
+      
+    },
+    "MountCount": 0,
+    "NeedsCopyUp": true,
+    "NeedsChown": true,
+    "LockNumber": 0
+  }
+]
 > network ls --format json
-[{"name":"podman","driver":"bridge","subnets":[{"subnet":"10.88.0.0/16"}]}]
+[
+  {
+    "name": "demo-tender-net",
+    "id": "09560fe9ae0a7f906cc7bedbbb659af7aeec314b4073dce68b09db4cb864360c",
+    "driver": "bridge",
+    "network_interface": "podman1",
+    "created": "2026-12-19T20:42:58.527095359+02:00",
+    "subnets": [
+      {
+        "subnet": "10.89.0.0/24",
+        "gateway": "10.89.0.1"
+      }
+    ],
+    "ipv6_enabled": false,
+    "internal": false,
+    "dns_enabled": true,
+    "ipam_options": {
+      "driver": "host-local"
+    }
+  },
+  {
+    "name": "podman",
+    "id": "2f259bab93aaaaa2542ba43ef33eb990d0999ee1b9924b557b7be53c0b7a1bb9",
+    "driver": "bridge",
+    "network_interface": "podman0",
+    "created": "2026-12-19T20:43:06.313491591+02:00",
+    "subnets": [
+      {
+        "subnet": "10.88.0.0/16",
+        "gateway": "10.88.0.1"
+      }
+    ],
+    "ipv6_enabled": false,
+    "internal": false,
+    "dns_enabled": false,
+    "ipam_options": {
+      "driver": "host-local"
+    }
+  }
+]
 > pod ps --format json
-[]
+[
+  {
+    "Cgroup": "/libpod_parent",
+    "Containers": [
+      {
+        "Id": "f9a6e43b3664c0578c2eeb2022914e8c2d93e95a2490aa37234dffdbe925ead7",
+        "Names": "9a2789c181b4-infra",
+        "Status": "running",
+        "RestartCount": 0
+      },
+      {
+        "Id": "c06e61e21f3364fff563dc4536de3e61314427eddf257454603d8a280f841af7",
+        "Names": "demo-tender-inpod",
+        "Status": "running",
+        "RestartCount": 0
+      }
+    ],
+    "Created": "2026-12-19T20:42:58.845825571+02:00",
+    "Id": "9a2789c181b4defc03716b47e3382484bc4c95243fa96bf3f77ff0e1a19ad46d",
+    "InfraId": "f9a6e43b3664c0578c2eeb2022914e8c2d93e95a2490aa37234dffdbe925ead7",
+    "Name": "demo-tender-pod",
+    "Namespace": "",
+    "Networks": [],
+    "Status": "Running",
+    "Labels": {
+      
+    }
+  }
+]
 > machine list --format json
-[{"Name":"podman-machine-default","VMType":"wsl","Running":true}]
+[
+    {
+        "Name": "podman-machine-default",
+        "Default": true,
+        "Created": "2026-12-19T20:41:11.698711+02:00",
+        "Running": true,
+        "Starting": false,
+        "LastUp": "0001-01-01T00:00:00Z",
+        "Stream": "default",
+        "VMType": "wsl",
+        "CPUs": 12,
+        "Memory": "2147483648",
+        "Swap": "0",
+        "DiskSize": "107374182400",
+        "Port": 53942,
+        "RemoteUsername": "user",
+        "IdentityPath": "C:\\Users\\demo\\.local\\share\\containers\\podman\\machine\\machine",
+        "UserModeNetworking": false
+    }
+]
 > stats --no-stream --format json
-[{"id":"f00dfeedf00d","name":"db","cpu_percent":"2.00%","mem_usage":"20MB / 2GB","mem_percent":"1.00%","net_io":"1kB / 2kB","block_io":"0B / 0B","pids":"7"}]
+[
+ {
+  "id": "f9a6e43b3664",
+  "name": "9a2789c181b4-infra",
+  "cpu_time": "3.557ms",
+  "cpu_percent": "0.04%",
+  "avg_cpu": "0.04%",
+  "mem_usage": "0B / 16.61GB",
+  "mem_percent": "0.00%",
+  "net_io": "198B / 542B",
+  "block_io": "0B / 0B",
+  "pids": "0"
+ },
+ {
+  "id": "eecfc8e35da7",
+  "name": "demo-tender-web",
+  "cpu_time": "3.104ms",
+  "cpu_percent": "0.03%",
+  "avg_cpu": "0.03%",
+  "mem_usage": "0B / 16.61GB",
+  "mem_percent": "0.00%",
+  "net_io": "1.36kB / 628B",
+  "block_io": "0B / 0B",
+  "pids": "0"
+ },
+ {
+  "id": "c06e61e21f33",
+  "name": "demo-tender-inpod",
+  "cpu_time": "3.004ms",
+  "cpu_percent": "0.03%",
+  "avg_cpu": "0.03%",
+  "mem_usage": "0B / 16.61GB",
+  "mem_percent": "0.00%",
+  "net_io": "198B / 542B",
+  "block_io": "0B / 0B",
+  "pids": "0"
+ }
+]
+> info --format json
+{
+  "host": {
+    "arch": "amd64",
+    "buildahVersion": "1.43.5",
+    "cgroupManager": "cgroupfs",
+    "cgroupVersion": "v2",
+    "cgroupControllers": [],
+    "conmon": {
+      "package": "conmon-2.2.1-2.fc44.x86_64",
+      "path": "/usr/bin/conmon",
+      "version": "conmon version 2.2.1, commit: "
+    },
+    "cpus": 24,
+    "cpuUtilization": {
+      "userPercent": 0.04,
+      "systemPercent": 0.03,
+      "idlePercent": 99.94
+    },
+    "databaseBackend": "sqlite",
+    "distribution": {
+      "distribution": "fedora",
+      "variant": "container",
+      "version": "44"
+    },
+    "eventLogger": "journald",
+    "freeLocks": 2042,
+    "hostname": "demo-host",
+    "idMappings": {
+      "gidmap": [
+        {
+          "container_id": 0,
+          "host_id": 1000,
+          "size": 1
+        },
+        {
+          "container_id": 1,
+          "host_id": 524288,
+          "size": 65536
+        }
+      ],
+      "uidmap": [
+        {
+          "container_id": 0,
+          "host_id": 1000,
+          "size": 1
+        },
+        {
+          "container_id": 1,
+          "host_id": 524288,
+          "size": 65536
+        }
+      ]
+    },
+    "kernel": "6.18.58.1-microsoft-standard-WSL2",
+    "logDriver": "journald",
+    "memFree": 11512500224,
+    "memTotal": 16608354304,
+    "networkBackend": "netavark",
+    "networkBackendInfo": {
+      "backend": "netavark",
+      "version": "netavark 1.17.2",
+      "package": "netavark-1.17.2-1.fc44.x86_64",
+      "path": "/usr/libexec/podman/netavark",
+      "dns": {
+        "version": "aardvark-dns 1.17.1",
+        "package": "aardvark-dns-1.17.1-1.fc44.x86_64",
+        "path": "/usr/libexec/podman/aardvark-dns"
+      },
+      "defaultNetwork": "podman"
+    },
+    "ociRuntime": {
+      "name": "crun",
+      "package": "crun-1.30-1.fc44.x86_64",
+      "path": "/usr/bin/crun",
+      "version": "crun version 1.30\ncommit: a6e70f254e509ceac317027c858082cc6da34cf2\nrundir: /run/user/1000/crun\nspec: 1.0.0\n+SYSTEMD +SELINUX +APPARMOR +CAP +SECCOMP +EBPF +CRIU +LIBKRUN +WASM:wasmedge +JSON_C"
+    },
+    "os": "linux",
+    "remoteSocket": {
+      "path": "unix:///run/user/1000/podman/podman.sock",
+      "exists": true
+    },
+    "rootlessNetworkCmd": "pasta",
+    "serviceIsRemote": true,
+    "security": {
+      "apparmorEnabled": false,
+      "capabilities": "CAP_CHOWN,CAP_DAC_OVERRIDE,CAP_FOWNER,CAP_FSETID,CAP_KILL,CAP_NET_BIND_SERVICE,CAP_SETFCAP,CAP_SETGID,CAP_SETPCAP,CAP_SETUID,CAP_SYS_CHROOT",
+      "rootless": true,
+      "seccompEnabled": true,
+      "seccompProfilePath": "/usr/share/containers/seccomp.json",
+      "selinuxEnabled": false
+    },
+    "slirp4netns": {
+      "executable": "",
+      "package": "",
+      "version": ""
+    },
+    "pasta": {
+      "executable": "/usr/bin/pasta",
+      "package": "passt-0^20261002.gcba3570-1.fc44.x86_64",
+      "version": "pasta 0^20261002.gcba3570-1.fc44.x86_64\nCopyright Red Hat\nGNU General Public License, version 2 or later\n  \u003chttps://www.gnu.org/licenses/old-licenses/gpl-2.0.html\u003e\nThis is free software: you are free to change and redistribute it.\nThere is NO WARRANTY, to the extent permitted by law.\n"
+    },
+    "swapFree": 4294967296,
+    "swapTotal": 4294967296,
+    "uptime": "9h 24m 4.00s (Approximately 0.38 days)",
+    "variant": "",
+    "linkmode": "dynamic"
+  },
+  "store": {
+    "configFile": "/home/user/.config/containers/storage.conf",
+    "containerStore": {
+      "number": 4,
+      "paused": 0,
+      "running": 3,
+      "stopped": 1
+    },
+    "graphDriverName": "overlay",
+    "graphOptions": {
+      
+    },
+    "graphRoot": "/home/user/.local/share/containers/storage",
+    "graphRootAllocated": 1081101176832,
+    "graphRootUsed": 862617600,
+    "graphStatus": {
+      "Backing Filesystem": "extfs",
+      "Native Overlay Diff": "true",
+      "Supports d_type": "true",
+      "Supports shifting": "false",
+      "Supports volatile": "true",
+      "Using metacopy": "false"
+    },
+    "imageCopyTmpDir": "/var/tmp",
+    "imageStore": {
+      "number": 1
+    },
+    "runRoot": "/run/user/1000/containers",
+    "volumePath": "/home/user/.local/share/containers/storage/volumes",
+    "transientStore": false
+  },
+  "registries": {
+    "search": [
+  "docker.io"
+]
+  },
+  "plugins": {
+    "volume": [
+      "local"
+    ],
+    "network": [
+      "bridge",
+      "macvlan",
+      "ipvlan"
+    ],
+    "log": [
+      "k8s-file",
+      "none",
+      "passthrough",
+      "journald"
+    ],
+    "authorization": null
+  },
+  "version": {
+    "APIVersion": "5.8.11",
+    "Version": "5.8.11",
+    "GoVersion": "go1.26.11-X:nodwarf5",
+    "GitCommit": "2fe8b50c2bfba110e8b9dfd28828d77c64973056",
+    "BuiltTime": "Tue Nov 24 02:00:00 2026",
+    "Built": 1795478400,
+    "BuildOrigin": "Copr: packit/podman-container-tools-podman-30358",
+    "OsArch": "linux/amd64",
+    "Os": "linux"
+  },
+  "Client": {
+    "APIVersion": "5.8.10",
+    "Version": "5.8.10",
+    "GoVersion": "go1.27.3",
+    "GitCommit": "eacf7fc89d8980899f687f53f657ae40e2597954",
+    "BuiltTime": "Tue Nov 10 21:45:42 2026",
+    "Built": 1794339942,
+    "OsArch": "windows/amd64",
+    "Os": "windows"
+  }
+}
+> system df --format json
+[
+    {"Type":"Images","Total":2,"Active":1,"RawSize":8093292,"RawReclaimable":0,"TotalCount":2,"Size":"8.093MB","Reclaimable":"0B (0%)"},
+    {"Type":"Containers","Total":4,"Active":3,"RawSize":73873,"RawReclaimable":24649,"TotalCount":4,"Size":"73.87kB","Reclaimable":"24.65kB (33%)"},
+    {"Type":"Local Volumes","Total":1,"Active":1,"RawSize":0,"RawReclaimable":0,"TotalCount":1,"Size":"0B","Reclaimable":"0B (0%)"}
+]
+> logs --tail 500 -t eecfc8e35da77f00cb8f589d1c68f606a3e8632b5abb99ce88d8a6a9fea949b8
+2026-12-19T20:42:59.541959000+02:00 hello
+2026-12-19T20:42:59.542783000+02:00 oops
+> rm -f -v missing
+
