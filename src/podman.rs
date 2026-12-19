@@ -297,9 +297,12 @@ pub fn merge_logs(out: &str, err: &str) -> String {
     lines.join("\n")
 }
 
-/// Container logs, last 500 lines, stdout and stderr in the order they were written.
+/// How many trailing lines of a container's log are fetched.
+pub const LOG_TAIL: usize = 500;
+
+/// Container logs, the last `LOG_TAIL` lines, stdout and stderr in the order they were written.
 pub fn logs(id: &str) -> Result<String, String> {
-    let out = cmd().args(["logs", "--tail", "500", "-t", id]).output().map_err(|e| e.to_string())?;
+    let out = cmd().args(["logs", "--tail", &LOG_TAIL.to_string(), "-t", id]).output().map_err(|e| e.to_string())?;
     let t = merge_logs(&String::from_utf8_lossy(&out.stdout), &String::from_utf8_lossy(&out.stderr));
     if out.status.success() { Ok(t) } else { Err(t) }
 }
@@ -360,22 +363,22 @@ pub fn first_name(v: &Value) -> String {
         .to_string()
 }
 
-pub fn ports(v: &Value) -> String {
-    v.get("Ports")
-        .and_then(|p| p.as_array())
-        .map(|a| {
-            a.iter()
-                .map(|p| {
-                    let g = |k| p.get(k).and_then(Value::as_u64).unwrap_or(0);
-                    let r = g("range").max(1);
-                    let span = |x: u64| if r > 1 { format!("{x}-{}", x + r - 1) } else { x.to_string() };
-                    let proto = match p.get("protocol").and_then(Value::as_str) { None | Some("" | "tcp") => String::new(), Some(x) => format!("/{x}") };
-                    format!("{}:{}{proto}", span(g("host_port")), span(g("container_port")))
-                })
-                .collect::<Vec<_>>()
-                .join(", ")
+/// Each published port as (text like "18090-18092:80-82", host port to open in a browser). Only tcp ports get one; for a range it is the first.
+pub fn port_items(v: &Value) -> Vec<(String, Option<u64>)> {
+    let list = v.get("Ports").and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[]);
+    list.iter()
+        .map(|p| {
+            let g = |k| p.get(k).and_then(Value::as_u64).unwrap_or(0);
+            let r = g("range").max(1);
+            let span = |x: u64| if r > 1 { format!("{x}-{}", x + r - 1) } else { x.to_string() };
+            let (proto, tcp) = match p.get("protocol").and_then(Value::as_str) { None | Some("" | "tcp") => (String::new(), true), Some(x) => (format!("/{x}"), false) };
+            (format!("{}:{}{proto}", span(g("host_port")), span(g("container_port"))), (tcp && g("host_port") > 0).then(|| g("host_port")))
         })
-        .unwrap_or_default()
+        .collect()
+}
+
+pub fn ports(v: &Value) -> String {
+    port_items(v).into_iter().map(|p| p.0).collect::<Vec<_>>().join(", ")
 }
 
 pub struct NewMachine { pub name: String, pub cpus: u32, pub mem_mb: u32, pub disk_gb: u32, pub rootful: bool, pub start: bool }
@@ -511,10 +514,15 @@ pub fn check_update() -> Result<Update, String> {
     })
 }
 
-/// Opens an https GitHub link in the default browser. Anything else is refused (on Windows the URL goes through cmd).
+/// Only GitHub release pages and the app's own published ports (http://localhost:<port>) may be opened.
+fn url_ok(url: &str) -> bool {
+    let local = url.strip_prefix("http://localhost:").is_some_and(|p| (1..=5).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_digit()));
+    (local || url.starts_with("https://github.com/")) && !url.contains(|c: char| c.is_whitespace() || "&|^<>\"%".contains(c))
+}
+
+/// Opens a link in the default browser; see `url_ok` for what is allowed (on Windows the URL goes through cmd).
 pub fn open_url(url: &str) {
-    let ok = url.starts_with("https://github.com/") && !url.contains(|c: char| c.is_whitespace() || "&|^<>\"%".contains(c));
-    if !ok { return; }
+    if !url_ok(url) { return; }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -787,6 +795,22 @@ mod tests {
     }
 
     #[test]
+    fn only_github_and_local_ports_open() {
+        for u in ["https://github.com/a/b/releases/tag/v1", "http://localhost:18090", "http://localhost:5"] { assert!(url_ok(u), "{u}"); }
+        for u in ["http://localhost:", "http://localhost:80/x", "http://localhost:80&calc", "http://localhost:123456", "http://localhost.evil.com:80", "https://evil.com/", "file:///c:/x.exe", "https://github.com/a b"] { assert!(!url_ok(u), "{u}"); }
+    }
+
+    #[test]
+    fn tcp_ports_link_to_their_first_host_port() {
+        let c = serde_json::json!({ "Ports": [
+            { "host_port": 18090, "container_port": 80, "range": 3, "protocol": "tcp" },
+            { "host_port": 15353, "container_port": 53, "protocol": "udp" },
+            { "host_port": 5432, "container_port": 5432 }] });
+        assert_eq!(port_items(&c), vec![("18090-18092:80-82".to_string(), Some(18090)), ("15353:53/udp".to_string(), None), ("5432:5432".to_string(), Some(5432))]);
+        assert_eq!(ports(&c), "18090-18092:80-82, 15353:53/udp, 5432:5432");
+    }
+
+    #[test]
     fn stats_text_is_parsed() {
         assert_eq!(parse_bytes("53.82MB"), 53_820_000);
         assert_eq!(parse_bytes("6.541kB"), 6_541);
@@ -842,6 +866,7 @@ mod fake_engine {
         assert!(query(&["--version"]).unwrap().starts_with("Docker version 29"));
         let c = rows(&["ps", "-a", "--format", "json"]);
         assert_eq!((first_name(&c[0]), s(&c[0], "State")), ("demo-tender-done".into(), "exited"));
+        assert_eq!(c[0]["ExitCode"], 0, "parsed from \"Exited (0) ...\"");
         let web = &c[1];
         assert_eq!((s(web, "State"), web["Labels"]["com.docker.compose.project"].as_str()), ("running", Some("demo-tender")));
         // Docker 29 lists each port of a published range on its own, with IPv4 and IPv6 rows.
@@ -873,6 +898,7 @@ mod fake_engine {
         use_fake(Engine::Nerdctl);
         let c = rows(&["ps", "-a", "--format", "json"]);
         assert_eq!((s(&c[0], "State"), s(&c[1], "State")), ("exited", "running"), "state read from Status (a bare \"Up\")");
+        assert_eq!(c[0]["ExitCode"], 0);
         assert_eq!(ports(&c[1]), "15453:53/udp, 18190-18192:80-82", "nerdctl prints ranges collapsed");
         assert_eq!(rows(&["images", "--format", "json"]).len(), 1);
         let n = rows(&["network", "ls", "--format", "json"]);
@@ -892,6 +918,7 @@ mod fake_engine {
         let web = c.iter().find(|c| first_name(c) == "demo-tender-web").unwrap();
         assert_eq!(ports(web), "18290-18292:80-82, 15553:53/udp");
         assert_eq!(c.iter().filter(|c| s(c, "PodName") == "demo-tender-pod").count(), 2);
+        assert!(c.iter().all(|c| c["ExitCode"].is_i64()), "podman reports ExitCode itself");
         assert_eq!(s(&rows(&["pod", "ps", "--format", "json"])[0], "Name"), "demo-tender-pod");
         assert_eq!(s(&rows(&["machine", "list", "--format", "json"])[0], "VMType"), "wsl");
         assert_eq!(parse_stats(&json(&["stats", "--no-stream", "--format", "json"]).unwrap()).len(), 3);

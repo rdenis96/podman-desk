@@ -102,13 +102,18 @@ enum Msg {
 
 /// What a row asked for; applied after drawing so the data stays immutably borrowed while drawing.
 enum Act {
-    Exec(Vec<String>),
-    Confirm(String, Vec<String>),
+    /// Command, and the summary shown in the footer when it succeeds (empty: the raw command).
+    Exec(Vec<String>, String),
+    /// Question, command, the footer summary on success, and the verb on the confirm button ("Remove").
+    Confirm(String, Vec<String>, String, String),
     Logs(String),
     Inspect(String, Vec<String>),
     Shell(String),
     Run(String),
     StopWsl,
+    /// Open the one-field dialog of the Images / Volumes / Networks tab's create button.
+    Ask(Ask),
+    NewMachine,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -129,6 +134,8 @@ struct App {
     tab: Tab,
     data: HashMap<Tab, Value>,
     filter: String,
+    /// Not saved: the Containers pills start at All on every launch.
+    state_filter: StateFilter,
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
     last_fetch: Instant,
@@ -143,7 +150,7 @@ struct App {
     status: Option<(bool, String, Instant)>,
     offline: Option<String>,
     viewer: Option<Viewer>,
-    confirm: Option<(String, Vec<String>)>,
+    confirm: Option<(String, Vec<String>, String, String)>,
     run: Option<RunForm>,
     machine: Option<(podman::NewMachine, String)>,
     ask: Option<(Ask, String)>,
@@ -216,7 +223,7 @@ impl App {
         let (tx, rx) = channel();
         let mut app = Self {
             update: None,
-            tab: Tab::Containers, data: HashMap::new(), filter: String::new(), tx, rx,
+            tab: Tab::Containers, data: HashMap::new(), filter: String::new(), state_filter: StateFilter::default(), tx, rx,
             last_fetch: Instant::now(), force: true, fetching: false, stats_fetching: false, last_stats: Instant::now(), stats: Stats::new(), hist: VecDeque::new(), busy: 0, status: None,
             offline: None, viewer: None, confirm: None, run: None, machine: None, ask: None,
             path_edit: cfg.path.clone(), cfg, detecting: false, update_checked: false, wsl_stopped: None, upgrading: None,
@@ -296,12 +303,12 @@ impl App {
     }
 
     /// Runs a CLI command in the background, reports the result, then refreshes.
-    fn exec(&mut self, ctx: &egui::Context, args: Vec<String>) {
+    fn exec(&mut self, ctx: &egui::Context, args: Vec<String>, done: String) {
         self.busy += 1;
         let (tx, ctx) = (self.tx.clone(), ctx.clone());
         std::thread::spawn(move || {
             let a: Vec<&str> = args.iter().map(String::as_str).collect();
-            let _ = tx.send(Msg::Done(podman::run(&a).map(|_| tf!("{cli} {args}  (done)", cli = engine().cli(), args = args.join(" ")))));
+            let _ = tx.send(Msg::Done(podman::run(&a).map(|_| if done.is_empty() { tf!("{cli} {args}  (done)", cli = engine().cli(), args = args.join(" ")) } else { done })));
             ctx.request_repaint();
         });
     }
@@ -393,8 +400,8 @@ impl App {
 
     fn apply(&mut self, ctx: &egui::Context, act: Act) {
         match act {
-            Act::Exec(a) => self.exec(ctx, a),
-            Act::Confirm(m, a) => self.confirm = Some((m, a)),
+            Act::Exec(a, done) => self.exec(ctx, a, done),
+            Act::Confirm(m, a, done, verb) => self.confirm = Some((m, a, done, verb)),
             Act::Logs(id) => self.view(ctx, tf!("Logs · {id}", id = &id[..12.min(id.len())]), Some(id.clone()), vec!["logs".into(), id]),
             Act::Inspect(t, a) => self.view(ctx, tf!("Inspect · {name}", name = t), None, a),
             Act::Shell(id) => {
@@ -405,9 +412,11 @@ impl App {
                     ctx.request_repaint();
                 });
             }
+            Act::Ask(kind) => self.ask = Some((kind, String::new())),
+            Act::NewMachine => self.machine = Some(new_machine_form()),
             Act::Run(image) => self.run = Some(RunForm { image, ..Default::default() }),
             // Empty args mark this confirm as "stop the distro" rather than a CLI command.
-            Act::StopWsl => self.confirm = Some((t("Stop the WSL distro the engine runs in? Every container in it stops; they start again with the distro.").into(), vec![])),
+            Act::StopWsl => self.confirm = Some((t("Stop the WSL distro the engine runs in? Every container in it stops; they start again with the distro.").into(), vec![], String::new(), t("Stop").into())),
         }
     }
 }
@@ -564,7 +573,7 @@ impl eframe::App for App {
                         if missing {
                             if action(ui, t("Open Settings"), t("Choose the engine or set the path to its CLI"), Tone::Neutral) { switch = Some(Tab::Settings); }
                         } else if is_podman {
-                            if action(ui, t("Start default machine"), "podman machine start", Tone::Primary) { act = Some(Act::Exec(vec!["machine".into(), "start".into()])); }
+                            if action(ui, t("Start default machine"), "podman machine start", Tone::Primary) { act = Some(Act::Exec(vec!["machine".into(), "start".into()], t("Started the default machine").into())); }
                             if action(ui, t("New machine"), t("Create a Podman machine"), Tone::Neutral) { new_machine = true; }
                         } else if action(ui, t("Refresh"), t("Try again"), Tone::Primary) { self.force = true; }
                     });
@@ -600,9 +609,10 @@ impl eframe::App for App {
                 return;
             }
             if self.offline.is_some() { return; } // do not show stale rows under the error banner
+            if self.tab == Tab::Containers && !rows.is_empty() { pills(ui, rows, &mut self.state_filter); }
             egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| match self.tab {
                 Tab::Settings => {}
-                Tab::Containers => containers(ui, rows, &f, &self.stats, &mut act),
+                Tab::Containers => containers(ui, rows, &f, self.state_filter, &self.stats, &mut act),
                 Tab::Images => images(ui, rows, &f, &mut act),
                 Tab::Volumes => volumes(ui, rows, &f, &mut act),
                 Tab::Networks => networks(ui, rows, &f, &mut act),
@@ -747,21 +757,21 @@ impl App {
         if let Some(z) = set_zoom { self.cfg.zoom = z; ctx.set_zoom_factor(z); changed = true; }
         if changed { self.cfg.save(); }
         if repick { self.pick_engine(&ctx); }
-        if test { self.exec(&ctx, vec!["--version".into()]); }
+        if test { self.exec(&ctx, vec!["--version".into()], String::new()); }
     }
 }
 
 impl App {
     fn dialogs(&mut self, ctx: &egui::Context) {
-        let mut exec: Option<Vec<String>> = None;
+        let mut exec: Option<(Vec<String>, String)> = None;
         let mut view: Option<(String, Option<String>, Vec<String>)> = None;
 
-        if let Some((msg, args)) = self.confirm.clone() {
+        if let Some((msg, args, done, verb)) = self.confirm.clone() {
             let mut open = true;
-            egui::Window::new(t("Are you sure?")).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).open(&mut open).show(ctx, |ui| {
+            egui::Window::new(t("Are you sure?")).id(egui::Id::unique("confirm")).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).open(&mut open).show(ctx, |ui| {
                 ui.label(msg);
                 ui.horizontal(|ui| {
-                    if action(ui, t("Yes, do it"), t("Confirm"), Tone::Danger) { exec = Some(args.clone()); self.confirm = None; }
+                    if action(ui, &verb, t("Confirm"), Tone::Danger) { exec = Some((args.clone(), done.clone())); self.confirm = None; }
                     if action(ui, t("Cancel"), t("Close without doing anything"), Tone::Neutral) { self.confirm = None; }
                 });
             });
@@ -769,13 +779,13 @@ impl App {
         }
 
         if let Some((kind, text)) = self.ask.as_mut() {
-            let (title, hint) = match kind {
-                Ask::Pull => (t("Pull image"), "docker.io/library/nginx:latest"),
-                Ask::Volume => (t("New volume"), t("volume name")),
-                Ask::Network => (t("New network"), t("network name")),
+            let (title, hint, key) = match kind {
+                Ask::Pull => (t("Pull image"), "docker.io/library/nginx:latest", "ask-pull"),
+                Ask::Volume => (t("New volume"), t("volume name"), "ask-volume"),
+                Ask::Network => (t("New network"), t("network name"), "ask-network"),
             };
             let (mut open, mut go) = (true, false);
-            egui::Window::new(title).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).open(&mut open).show(ctx, |ui| {
+            egui::Window::new(title).id(egui::Id::unique(key)).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).open(&mut open).show(ctx, |ui| {
                 let r = ui.add(egui::TextEdit::singleline(text).hint_text(hint).desired_width(320.0));
                 r.request_focus();
                 go = action(ui, t("OK"), t("Confirm"), Tone::Primary) || ui.input(|i| i.key_pressed(egui::Key::Enter));
@@ -783,9 +793,9 @@ impl App {
             if go && !text.trim().is_empty() {
                 let t = text.trim().to_string();
                 exec = Some(match kind {
-                    Ask::Pull => vec!["pull".into(), t],
-                    Ask::Volume => vec!["volume".into(), "create".into(), t],
-                    Ask::Network => vec!["network".into(), "create".into(), t],
+                    Ask::Pull => (vec!["pull".into(), t.clone()], tf!("Pulled {name}", name = t)),
+                    Ask::Volume => (vec!["volume".into(), "create".into(), t.clone()], tf!("Created volume {name}", name = t)),
+                    Ask::Network => (vec!["network".into(), "create".into(), t.clone()], tf!("Created network {name}", name = t)),
                 });
                 open = false;
             }
@@ -794,7 +804,7 @@ impl App {
 
         if let Some(f) = self.run.as_mut() {
             let (mut open, mut go) = (true, false);
-            egui::Window::new(t("Run a container")).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).open(&mut open).show(ctx, |ui| {
+            egui::Window::new(t("Run a container")).id(egui::Id::unique("run")).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).open(&mut open).show(ctx, |ui| {
                 egui::Grid::new("runform").num_columns(2).show(ui, |ui| {
                     for (label, val, hint) in [
                         (t("Image"), &mut f.image, "nginx:latest"),
@@ -819,7 +829,7 @@ impl App {
                     }
                 }
                 a.push(f.image.trim().into());
-                exec = Some(a);
+                exec = Some((a, tf!("Started a container from {image}", image = f.image.trim())));
                 open = false;
             }
             if !open { self.run = None; }
@@ -827,7 +837,7 @@ impl App {
 
         if let Some((m, err)) = self.machine.as_mut() {
             let (mut open, mut go) = (true, false);
-            egui::Window::new(t("New machine")).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).open(&mut open).show(ctx, |ui| {
+            egui::Window::new(t("New machine")).id(egui::Id::unique("new-machine")).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).open(&mut open).show(ctx, |ui| {
                 egui::Grid::new("machineform").num_columns(2).show(ui, |ui| {
                     ui.label(t("Name"));
                     ui.add(egui::TextEdit::singleline(&mut m.name).hint_text("podman-machine-dev").desired_width(240.0));
@@ -851,7 +861,7 @@ impl App {
             });
             if go {
                 match podman::machine_init_args(m) {
-                    Ok(a) => { exec = Some(a); open = false; }
+                    Ok(a) => { exec = Some((a, tf!("Created machine {name}", name = m.name.trim()))); open = false; }
                     Err(e) => *err = e,
                 }
             }
@@ -861,7 +871,7 @@ impl App {
         if let Some(v) = self.viewer.as_mut() {
             let mut open = true;
             let mut reload = false;
-            egui::Window::new(v.title.clone()).open(&mut open).default_size([760.0, 460.0]).show(ctx, |ui| {
+            egui::Window::new(v.title.clone()).id(egui::Id::unique("viewer")).open(&mut open).default_size([760.0, 460.0]).show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     if v.logs_of.is_some() {
                         if action(ui, t("Refresh"), t("Reload the logs"), Tone::Neutral) { reload = true; }
@@ -869,7 +879,10 @@ impl App {
                     }
                     if action(ui, t("Copy"), t("Copy to the clipboard"), Tone::Neutral) { ui.ctx().copy_text(v.text.clone()); }
                     ui.add(egui::TextEdit::singleline(&mut v.find).hint_text(t("Search…")).desired_width(180.0).margin(egui::Margin::symmetric(8, 5)));
+                    let needle = v.find.to_lowercase();
+                    if !needle.is_empty() { ui.label(RichText::new(match_label(v.text.lines().filter(|l| l.to_lowercase().contains(&needle)).count())).weak()); }
                 });
+                if v.logs_of.is_some() { ui.label(RichText::new(tf!("Only the last {n} lines are shown.", n = podman::LOG_TAIL)).weak().small()); }
                 let needle = v.find.to_lowercase();
                 let shown = if needle.is_empty() { v.text.clone() } else {
                     v.text.lines().filter(|l| l.to_lowercase().contains(&needle)).collect::<Vec<_>>().join("\n")
@@ -883,12 +896,15 @@ impl App {
             if !open { self.viewer = None; }
         }
 
-        if let Some(a) = exec {
-            if a.is_empty() { self.stop_wsl(ctx); } else { self.exec(ctx, a); }
+        if let Some((a, done)) = exec {
+            if a.is_empty() { self.stop_wsl(ctx); } else { self.exec(ctx, a, done); }
         }
         if let Some((t, l, a)) = view { self.view(ctx, t, l, a); }
     }
 }
+
+/// "1 match" / "3 matches" next to the log search box.
+fn match_label(n: usize) -> String { if n == 1 { t("1 match").into() } else { tf!("{n} matches", n = n) } }
 
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
@@ -899,4 +915,14 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
     eframe::run_native("Tender", options, Box::new(|cc| Ok(Box::new(App::new(cc)))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn match_counts_read_naturally() {
+        assert_eq!((match_label(0), match_label(1), match_label(3)), ("0 matches".into(), "1 match".into(), "3 matches".into()));
+    }
 }
