@@ -26,6 +26,7 @@ jobs:
           Copy-Item target/release/podman-desk.exe, install.ps1, README.md, LICENSE dist/
           Compress-Archive dist/* podman-desk-windows.zip
       - uses: actions/upload-artifact@v4
+        continue-on-error: true # the account's artifact storage quota can be full; releases do not need it
         with:
           name: podman-desk-windows
           path: podman-desk-windows.zip
