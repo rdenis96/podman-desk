@@ -84,9 +84,29 @@ fn wsl_words(bin: &str) -> Option<Vec<&str>> {
     (cfg!(windows) && w.len() > 1 && (w[0].eq_ignore_ascii_case("wsl") || w[0].eq_ignore_ascii_case("wsl.exe"))).then_some(w)
 }
 
+/// The wsl.exe options of a WSL CLI command (`-d Ubuntu -u root`), without the CLI word and any separator.
+fn wsl_opts<'a>(w: &[&'a str]) -> Vec<&'a str> {
+    w[1..w.len() - 1].iter().copied().filter(|a| !matches!(*a, "--" | "-e" | "--exec")).collect()
+}
+
+/// The same distro as root, for package commands.
+#[cfg(windows)]
+fn wsl_root(w: &[&str]) -> Vec<String> {
+    let mut o: Vec<String> = vec![];
+    let mut skip = false;
+    for a in wsl_opts(w) {
+        if skip { skip = false; continue; }
+        if a == "-u" || a == "--user" { skip = true; continue; }
+        o.push(a.to_string());
+    }
+    o.extend(["-u".into(), "root".into(), "-e".into()]);
+    o
+}
+
 fn base(bin: String) -> Command {
     let mut c = match wsl_words(&bin) {
-        Some(w) => { let mut c = Command::new("wsl.exe"); c.args(&w[1..]); c }
+        // -e runs the CLI itself: without it wsl.exe joins the arguments into one bash line, and `&&` or quotes in them break.
+        Some(w) => { let mut c = Command::new("wsl.exe"); c.args(wsl_opts(&w)).arg("-e").arg(w[w.len() - 1]); c }
         None => Command::new(&bin),
     };
     #[cfg(windows)]
@@ -116,7 +136,7 @@ pub fn is_wsl() -> bool { wsl_words(&bin()).is_some() }
 fn wsl_distro(w: &[&str]) -> Option<String> {
     use std::os::windows::process::CommandExt;
     if let Some(i) = w.iter().position(|a| *a == "-d" || *a == "--distribution") { return w.get(i + 1).map(|s| s.to_string()); }
-    let o = Command::new("wsl.exe").args(["--", "sh", "-c", "echo $WSL_DISTRO_NAME"]).creation_flags(0x0800_0000).output().ok()?;
+    let o = Command::new("wsl.exe").args(["-e", "sh", "-c", "echo $WSL_DISTRO_NAME"]).creation_flags(0x0800_0000).output().ok()?;
     let n = String::from_utf8_lossy(&o.stdout).trim().to_string();
     (!n.is_empty()).then_some(n)
 }
@@ -131,7 +151,7 @@ pub fn stop_wsl() -> Result<String, String> {
         let w = wsl_words(&b).ok_or("The engine does not run in WSL")?;
         let d = wsl_distro(&w).ok_or("Could not tell which WSL distro the engine runs in")?;
         let services = "systemctl stop docker.socket docker containerd podman.socket podman 2>/dev/null; true";
-        let _ = Command::new("wsl.exe").args(["-d", &d, "-u", "root", "--", "sh", "-c", services]).creation_flags(0x0800_0000).output();
+        let _ = Command::new("wsl.exe").args(["-d", &d, "-u", "root", "-e", "sh", "-c", services]).creation_flags(0x0800_0000).output();
         let o = Command::new("wsl.exe").args(["--terminate", &d]).creation_flags(0x0800_0000).output().map_err(|e| format!("Cannot run wsl.exe: {e}"))?;
         STARTED.lock().unwrap().clear(); // the next start brings the keep-alive back
         // wsl.exe writes its own messages in UTF-16.
@@ -153,10 +173,10 @@ pub fn keep_wsl_alive() {
         if *done == bin() { return; }
         *done = bin();
         use std::os::windows::process::CommandExt;
-        let distro: Vec<&str> = w[1..w.len() - 1].iter().copied().filter(|a| *a != "--").collect();
+        let distro = wsl_opts(&w);
         // Not `a && b || c`: a busy lock must end this one, not fall through to a second sleep.
         let keep = "if command -v flock >/dev/null; then exec flock -n /tmp/tender-keepalive.lock sleep infinity; else exec sleep infinity; fi";
-        let _ = Command::new("wsl.exe").args(&distro).args(["--", "sh", "-c", keep]).creation_flags(0x0800_0000)
+        let _ = Command::new("wsl.exe").args(&distro).args(["-e", "sh", "-c", keep]).creation_flags(0x0800_0000)
             .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn();
     }
 }
@@ -329,7 +349,54 @@ fn release_repo(e: Engine) -> &'static str {
 
 /// Compares `<cli> --version` with the latest GitHub release (curl ships with Windows 10+ and macOS).
 /// Only the release endpoint is contacted; nothing about the machine or containers is sent.
+/// For a CLI inside WSL: finds the package that owns it (dpkg or rpm) and checks or upgrades it with apt or dnf.
+/// `check` prints "package installed candidate". Exit 3: CLI not found, 4: not from a package, 5: no known package manager.
+#[cfg(windows)]
+const WSL_PKG: &str = r#"b=$(command -v $2) || exit 3
+f=$(readlink -f $b)
+if command -v dpkg-query >/dev/null; then
+  p=$(dpkg -S $f 2>/dev/null | head -n1 | cut -d: -f1); [ -n "$p" ] || exit 4
+  if [ $1 = up ]; then DEBIAN_FRONTEND=noninteractive apt-get install -y -q --only-upgrade $p; exit; fi
+  apt-get update -qq >/dev/null 2>&1
+  echo $p $(dpkg-query -W -f='${Version}' $p) $(apt-cache policy $p | awk '/Candidate:/{print $2}')
+elif command -v rpm >/dev/null; then
+  p=$(rpm -qf --qf '%{NAME}' $f 2>/dev/null) || exit 4
+  if [ $1 = up ]; then dnf -y -q upgrade $p; exit; fi
+  c=$(rpm -q --qf '%{VERSION}-%{RELEASE}' $p); n=$(dnf -q check-update $p 2>/dev/null | awk 'NF==3{print $2}' | head -n1)
+  echo $p $c ${n:-$c}
+else exit 5; fi"#;
+
+#[cfg(windows)]
+fn wsl_pkg(action: &str) -> Result<String, String> {
+    let b = bin();
+    let w = wsl_words(&b).ok_or("not a WSL CLI")?;
+    let o = base("wsl.exe".into()).args(wsl_root(&w)).args(["sh", "-c", WSL_PKG, "sh", action, w[w.len() - 1]]).output().map_err(|e| e.to_string())?;
+    let text = String::from_utf8_lossy(&o.stdout).trim().to_string();
+    match o.status.code() {
+        Some(0) => Ok(text),
+        Some(4) => Err(format!("{} was not installed from a package, so Tender cannot update it", w[w.len() - 1])),
+        Some(3 | 5) => Err("no package manager Tender knows (apt, dnf) for this CLI".into()),
+        _ => Err(last_lines(&format!("{text}\n{}", String::from_utf8_lossy(&o.stderr)))),
+    }
+}
+
+/// "docker.io 29.1.3-0ubuntu3 29.1.4-0ubuntu1" -> an Update; same versions mean nothing newer.
+fn pkg_update(line: &str) -> Option<Update> {
+    let mut it = line.split_whitespace();
+    let (_, cur, new) = (it.next()?, it.next()?, it.next()?);
+    Some(Update { current: cur.into(), latest: new.into(), url: String::new(), newer: cur != new && new != "(none)" })
+}
+
+/// The end of a long tool output, where the error usually is.
+fn last_lines(t: &str) -> String {
+    let l: Vec<&str> = t.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    l[l.len().saturating_sub(3)..].join("\n")
+}
+
+/// Inside WSL the distro's own package is what can be installed, so its version is the one compared, not GitHub's.
 pub fn check_update() -> Result<Update, String> {
+    #[cfg(windows)]
+    if is_wsl() { return wsl_pkg("check").and_then(|l| pkg_update(&l).ok_or_else(|| "unexpected package manager output".into())); }
     let e = engine();
     let current = run(&["--version"])?;
     let mut c = Command::new(if cfg!(windows) { "curl.exe" } else { "curl" });
@@ -365,36 +432,37 @@ pub fn open_url(url: &str) {
     let _ = Command::new("xdg-open").arg(url).spawn();
 }
 
+/// Whether Update can do the whole job by itself; without that the banner offers only the release notes.
+pub fn can_upgrade() -> bool { is_wsl() || !(cfg!(windows) && engine() == Engine::Nerdctl) }
+
 /// What the Update button does, for its tooltip.
 pub fn upgrade_hint() -> String {
-    if wsl_words(&bin()).is_some() { return "Shows how to update a CLI that runs inside WSL".into(); }
-    if cfg!(windows) && engine() == Engine::Nerdctl { return "Shows how to update in a console window".into(); }
-    if cfg!(windows) { "Runs winget upgrade in a console window".into() } else { format!("Runs brew upgrade {} in Terminal", engine().cli()) }
+    if is_wsl() { return "Upgrades its package inside WSL, in the background".into(); }
+    if cfg!(windows) { "Runs winget upgrade in the background".into() } else { format!("Runs brew upgrade {} in the background", engine().cli()) }
 }
 
-/// Upgrades the CLI (winget on Windows, Homebrew on macOS) in a visible console so progress and errors are seen.
+/// Upgrades the CLI with no window: apt or dnf inside WSL, winget on Windows, Homebrew on macOS.
 /// Docker Desktop and similar apps update from their own menu; this only moves the CLI.
-pub fn upgrade_cli() {
-    let (e, repo) = (engine(), release_repo(engine()));
+pub fn upgrade_cli() -> Result<String, String> {
+    let e = engine();
     #[cfg(windows)]
     {
-        let id = match e { Engine::Podman => "Podman.CLI", Engine::Docker => "Docker.DockerCLI", Engine::Nerdctl => "" };
-        let msg = if wsl_words(&bin()).is_some() {
-            format!("echo {0} runs inside WSL. Update it there with the distro's package manager, for example: sudo apt update ^&^& sudo apt upgrade", e.label())
-        } else if id.is_empty() {
-            format!("echo Update {0} the way you installed it: https://github.com/{1}/releases", e.label(), repo)
-        } else {
-            format!("winget upgrade --id {id} --exact || echo {0} was not installed with winget. Update it the way you installed it: https://github.com/{1}/releases", e.label(), repo)
-        };
-        let _ = Command::new("cmd").args(["/c", "start", &format!("Update {}", e.label()), "cmd", "/k", &msg]).spawn();
+        if is_wsl() { return wsl_pkg("up").map(|_| format!("{} updated", e.label())); }
+        let id = match e { Engine::Podman => "Podman.CLI", Engine::Docker => "Docker.DockerCLI", Engine::Nerdctl => return Err("nerdctl has no winget package".into()) };
+        let o = base("winget".into())
+            .args(["upgrade", "--id", id, "--exact", "--silent", "--disable-interactivity", "--accept-package-agreements", "--accept-source-agreements"])
+            .output().map_err(|err| format!("winget not found ({err}); update {} the way you installed it", e.label()))?;
+        // winget redraws progress with carriage returns; keep what follows the last one on each line.
+        let text: String = String::from_utf8_lossy(&o.stdout).lines().map(|l| l.rsplit('\r').next().unwrap_or(l)).collect::<Vec<_>>().join("\n");
+        if o.status.success() { Ok(format!("{} updated with winget", e.label())) } else { Err(format!("winget could not update {}:\n{}", e.label(), last_lines(&text))) }
     }
     #[cfg(target_os = "macos")]
     {
-        let line = format!("export PATH={dirs}:$PATH; brew upgrade {cli} || echo '{label} was not installed with Homebrew. Update it the way you installed it: https://github.com/{repo}/releases'", dirs = MAC_DIRS.join(":"), cli = e.cli(), label = e.label());
-        let _ = mac_terminal(&line);
+        let o = base("brew".into()).args(["upgrade", e.cli()]).output().map_err(|err| format!("Homebrew not found ({err}); update {} the way you installed it", e.label()))?;
+        if o.status.success() { Ok(format!("{} updated with Homebrew", e.label())) } else { Err(last_lines(&String::from_utf8_lossy(&o.stderr))) }
     }
     #[cfg(not(any(windows, target_os = "macos")))]
-    let _ = (e, repo);
+    { Err(format!("Update {} with your package manager", e.label())) }
 }
 
 /// One row of `podman stats`; the CLI prints every number as text with units.
@@ -553,6 +621,18 @@ mod tests {
         for a in [["stop", id.as_str()], ["start", id.as_str()], ["restart", id.as_str()]] { run(&a).unwrap_or_else(|err| panic!("{a:?}: {err}")); }
         run(&["rm", "-f", &id]).unwrap();
         println!("run/stop/start/restart/rm, logs, inspect, exec, stats: ok");
+    }
+
+    #[test]
+    fn package_updates() {
+        let u = pkg_update("docker.io 29.1.3-0ubuntu3 29.1.4-0ubuntu1").unwrap();
+        assert!(u.newer);
+        assert_eq!((u.current.as_str(), u.latest.as_str()), ("29.1.3-0ubuntu3", "29.1.4-0ubuntu1"));
+        assert!(!pkg_update("docker.io 29.1.3 29.1.3").unwrap().newer);
+        assert!(!pkg_update("docker.io 29.1.3 (none)").unwrap().newer);
+        assert!(pkg_update("garbage").is_none());
+        assert_eq!(last_lines("a\n\nb\nc\nd\n"), "b\nc\nd");
+        assert_eq!(wsl_opts(&["wsl", "-d", "Ubuntu", "--", "docker"]), ["-d", "Ubuntu"]);
     }
 
     #[test]

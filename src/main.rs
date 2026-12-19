@@ -88,6 +88,7 @@ enum Msg {
     Data(Tab, Result<Value, String>),
     Stats(Result<Vec<Stat>, String>),
     Update(Result<podman::Update, String>),
+    Upgraded(Result<String, String>),
     Done(Result<String, String>),
     Text(String, Result<String, String>),
     Engine(Engine),
@@ -345,6 +346,11 @@ impl App {
                     if self.hist.len() > 120 { self.hist.pop_front(); }
                 }
                 Msg::Update(r) => self.update = r.ok().filter(|u| u.newer),
+                Msg::Upgraded(r) => {
+                    self.busy = self.busy.saturating_sub(1);
+                    if r.is_ok() { self.update = None; self.force = true; }
+                    self.status = Some((r.is_ok(), r.unwrap_or_else(|e| e)));
+                }
                 Msg::Done(r) => {
                     self.busy = self.busy.saturating_sub(1);
                     self.status = Some(match r { Ok(m) => (true, m), Err(e) => (false, e) });
@@ -480,6 +486,7 @@ impl eframe::App for App {
             });
         });
         let mut dismiss = false;
+        let mut upgrade = false;
         let mut new_machine = false;
         egui::CentralPanel::default().show(ui, |ui| {
             if let Some(u) = &self.update {
@@ -489,8 +496,8 @@ impl eframe::App for App {
                         ui.label(RichText::new(format!("{} {} is available (you have {}).", engine().label(), u.latest, u.current)).color(AMBER));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if action(ui, "Later", "Hide until next launch", Tone::Neutral) { dismiss = true; }
-                            if action(ui, "Update", &podman::upgrade_hint(), Tone::Primary) { podman::upgrade_cli(); }
-                            if action(ui, "What's new", "Open the release page", Tone::Neutral) { podman::open_url(&u.url); }
+                            if podman::can_upgrade() && action(ui, "Update", &podman::upgrade_hint(), Tone::Primary) { upgrade = true; }
+                            if !u.url.is_empty() && action(ui, "What's new", "Open the release page", Tone::Neutral) { podman::open_url(&u.url); }
                         });
                     });
                 });
@@ -581,6 +588,16 @@ impl eframe::App for App {
         });
 
         if dismiss { self.update = None; }
+        if upgrade {
+            self.update = None; // hides the button while it runs, so it cannot start twice
+            self.busy += 1;
+            self.status = Some((true, format!("Updating {}…", engine().label())));
+            let (tx, ctx) = (self.tx.clone(), ctx.clone());
+            std::thread::spawn(move || {
+                let _ = tx.send(Msg::Upgraded(podman::upgrade_cli()));
+                ctx.request_repaint();
+            });
+        }
         if new_machine { self.machine = Some(new_machine_form()); }
         if let Some(t) = details { self.viewer = Some(Viewer::new("Error details".into(), t, None)); }
         self.dialogs(&ctx);
