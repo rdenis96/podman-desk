@@ -2,6 +2,8 @@
 name = "podman-desk"
 version = "0.1.0"
 edition = "2024"
+description = "A small native Windows front end for the podman command line"
+license = "MIT"
 
 [dependencies]
 eframe = { version = "0.38.1", default-features = false, features = ["glow", "default_fonts", "clipboard"] }
