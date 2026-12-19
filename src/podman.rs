@@ -124,7 +124,16 @@ fn engine_of_path(p: &str) -> Option<Engine> {
 pub fn detect() -> Engine {
     if let Some(e) = engine_of_path(&BIN.read().unwrap()) { return e; }
     let installed: Vec<Engine> = Engine::ALL.into_iter().filter(|e| works(*e, &["--version"])).collect();
-    installed.iter().copied().find(|e| works(*e, &["ps"])).or(installed.first().copied()).unwrap_or(Engine::Podman)
+    if let Some(e) = installed.iter().copied().find(|e| works(*e, &["ps"])) { return e; }
+    // Nothing on Windows reaches an engine: a CLI inside the default WSL distro may (Docker Engine or nerdctl installed in Ubuntu).
+    #[cfg(windows)]
+    if BIN.read().unwrap().is_empty() {
+        for e in Engine::ALL {
+            let line = format!("wsl {}", e.cli());
+            if base(line.clone()).args(["ps"]).output().is_ok_and(|o| o.status.success()) { set_binary(&line); return e; }
+        }
+    }
+    installed.first().copied().unwrap_or(Engine::Podman)
 }
 
 pub fn run(args: &[&str]) -> Result<String, String> {
@@ -306,6 +315,7 @@ pub fn open_url(url: &str) {
 
 /// What the Update button does, for its tooltip.
 pub fn upgrade_hint() -> String {
+    if wsl_words(&bin()).is_some() { return "Shows how to update a CLI that runs inside WSL".into(); }
     if cfg!(windows) && engine() == Engine::Nerdctl { return "Shows how to update in a console window".into(); }
     if cfg!(windows) { "Runs winget upgrade in a console window".into() } else { format!("Runs brew upgrade {} in Terminal", engine().cli()) }
 }
@@ -317,7 +327,9 @@ pub fn upgrade_cli() {
     #[cfg(windows)]
     {
         let id = match e { Engine::Podman => "Podman.CLI", Engine::Docker => "Docker.DockerCLI", Engine::Nerdctl => "" };
-        let msg = if id.is_empty() {
+        let msg = if wsl_words(&bin()).is_some() {
+            format!("echo {0} runs inside WSL. Update it there with the distro's package manager, for example: sudo apt update ^&^& sudo apt upgrade", e.label())
+        } else if id.is_empty() {
             format!("echo Update {0} the way you installed it: https://github.com/{1}/releases", e.label(), repo)
         } else {
             format!("winget upgrade --id {id} --exact || echo {0} was not installed with winget. Update it the way you installed it: https://github.com/{1}/releases", e.label(), repo)
