@@ -1,9 +1,10 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+mod docker;
 mod podman;
 mod views;
 
 use eframe::egui::{self, Color32, RichText};
-use podman::{human_size, s, Stat};
+use podman::{engine, human_size, s, Engine, Stat};
 use views::*;
 use serde_json::Value;
 use std::{
@@ -26,10 +27,15 @@ enum Tab { Containers, Images, Volumes, Networks, Pods, Machines, System, Settin
 /// Saved on every change to %APPDATA%\Tender\settings.json (Windows) or ~/Library/Application Support/Tender/settings.json (macOS).
 #[derive(Clone)]
 struct Settings {
-    check_updates: bool, dark: bool, refresh: u64, zoom: f32, podman: String }
+    check_updates: bool, dark: bool, refresh: u64, zoom: f32,
+    /// "auto", "podman", "docker" or "nerdctl".
+    engine: String,
+    /// Custom executable for the active engine; empty means find it.
+    path: String,
+}
 
 impl Default for Settings {
-    fn default() -> Self { Self { check_updates: true, dark: true, refresh: 3, zoom: 1.0, podman: String::new() } }
+    fn default() -> Self { Self { check_updates: true, dark: true, refresh: 3, zoom: 1.0, engine: "auto".into(), path: String::new() } }
 }
 
 impl Settings {
@@ -55,14 +61,15 @@ impl Settings {
             dark: v["dark"].as_bool().unwrap_or(d.dark),
             refresh: v["refresh"].as_u64().unwrap_or(d.refresh),
             zoom: v["zoom"].as_f64().map_or(d.zoom, |z| (z as f32).clamp(0.7, 2.0)),
-            podman: v["podman"].as_str().unwrap_or("").to_string(),
+            engine: v["engine"].as_str().filter(|e| Engine::from_name(e).is_some()).unwrap_or("auto").to_string(),
+            path: v["path"].as_str().unwrap_or("").to_string(),
         }
     }
 
     fn save(&self) {
         if let Some(p) = Self::path() {
             let _ = std::fs::create_dir_all(p.parent().unwrap());
-            let _ = std::fs::write(p, serde_json::json!({ "dark": self.dark, "refresh": self.refresh, "zoom": self.zoom, "podman": self.podman, "check_updates": self.check_updates }).to_string());
+            let _ = std::fs::write(p, serde_json::json!({ "dark": self.dark, "refresh": self.refresh, "zoom": self.zoom, "engine": self.engine, "path": self.path, "check_updates": self.check_updates }).to_string());
         }
     }
 }
@@ -83,6 +90,7 @@ enum Msg {
     Update(Result<podman::Update, String>),
     Done(Result<String, String>),
     Text(String, Result<String, String>),
+    Engine(Engine),
 }
 
 /// What a row asked for; applied after drawing so the data stays immutably borrowed while drawing.
@@ -132,7 +140,10 @@ struct App {
     machine: Option<(podman::NewMachine, String)>,
     ask: Option<(Ask, String)>,
     cfg: Settings,
-    podman_edit: String,
+    path_edit: String,
+    /// Auto detection is running; nothing is fetched until it answers.
+    detecting: bool,
+    update_checked: bool,
 }
 
 fn new_machine_form() -> (podman::NewMachine, String) {
@@ -187,25 +198,51 @@ fn apply_theme(ctx: &egui::Context, dark: bool) {
 impl App {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let cfg = Settings::load();
-        podman::set_binary(&cfg.podman);
         apply_theme(&cc.egui_ctx, cfg.dark);
         cc.egui_ctx.set_zoom_factor(cfg.zoom);
         let (tx, rx) = channel();
-        // Once per launch, off the UI thread; failures (offline, rate limit) are silent.
-        if cfg.check_updates {
-            let (utx, uctx) = (tx.clone(), cc.egui_ctx.clone());
-            std::thread::spawn(move || {
-                let _ = utx.send(Msg::Update(podman::check_update()));
-                uctx.request_repaint();
-            });
-        }
-        Self {
+        let mut app = Self {
             update: None,
             tab: Tab::Containers, data: HashMap::new(), filter: String::new(), tx, rx,
             last_fetch: Instant::now(), force: true, fetching: false, stats_fetching: false, last_stats: Instant::now(), stats: Stats::new(), hist: VecDeque::new(), busy: 0, status: None,
             offline: None, viewer: None, confirm: None, run: None, machine: None, ask: None,
-            podman_edit: cfg.podman.clone(), cfg,
+            path_edit: cfg.path.clone(), cfg, detecting: false, update_checked: false,
+        };
+        app.pick_engine(&cc.egui_ctx);
+        app
+    }
+
+    /// Applies the engine and path settings: an explicit engine at once, Auto in the background.
+    /// Clears everything the old engine showed. An in-flight fetch from the old engine may still land once (tolerated).
+    fn pick_engine(&mut self, ctx: &egui::Context) {
+        podman::set_binary(&self.cfg.path);
+        self.data.clear();
+        self.stats.clear();
+        self.hist.clear();
+        (self.offline, self.status, self.update) = (None, None, None);
+        (self.force, self.fetching, self.stats_fetching) = (true, false, false);
+        match Engine::from_name(&self.cfg.engine) {
+            Some(e) => { podman::set_engine(e); self.detecting = false; self.check_update(ctx); }
+            None => {
+                self.detecting = true;
+                let (tx, ctx) = (self.tx.clone(), ctx.clone());
+                std::thread::spawn(move || {
+                    let _ = tx.send(Msg::Engine(podman::detect()));
+                    ctx.request_repaint();
+                });
+            }
         }
+    }
+
+    /// Once per launch, after the engine is known, off the UI thread; failures (offline, rate limit) are silent.
+    fn check_update(&mut self, ctx: &egui::Context) {
+        if !self.cfg.check_updates || self.update_checked { return; }
+        self.update_checked = true;
+        let (tx, ctx) = (self.tx.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(Msg::Update(podman::check_update()));
+            ctx.request_repaint();
+        });
     }
 
     fn fetch(&mut self, ctx: &egui::Context) {
@@ -244,13 +281,13 @@ impl App {
         });
     }
 
-    /// Runs a podman command in the background, reports the result, then refreshes.
+    /// Runs a CLI command in the background, reports the result, then refreshes.
     fn exec(&mut self, ctx: &egui::Context, args: Vec<String>) {
         self.busy += 1;
         let (tx, ctx) = (self.tx.clone(), ctx.clone());
         std::thread::spawn(move || {
             let a: Vec<&str> = args.iter().map(String::as_str).collect();
-            let _ = tx.send(Msg::Done(podman::run(&a).map(|_| format!("podman {}  (done)", args.join(" ")))));
+            let _ = tx.send(Msg::Done(podman::run(&a).map(|_| format!("{} {}  (done)", engine().cli(), args.join(" ")))));
             ctx.request_repaint();
         });
     }
@@ -275,7 +312,7 @@ impl App {
         });
     }
 
-    fn drain(&mut self) {
+    fn drain(&mut self, ctx: &egui::Context) {
         while let Ok(m) = self.rx.try_recv() {
             match m {
                 Msg::Data(tab, r) => {
@@ -298,6 +335,12 @@ impl App {
                     self.busy = self.busy.saturating_sub(1);
                     self.status = Some(match r { Ok(m) => (true, m), Err(e) => (false, e) });
                     self.force = true; // refresh right away
+                }
+                Msg::Engine(e) => {
+                    podman::set_engine(e);
+                    self.detecting = false;
+                    self.force = true;
+                    self.check_update(ctx);
                 }
                 Msg::Text(title, r) => {
                     if let Some(v) = self.viewer.as_mut().filter(|v| v.title == title) {
@@ -331,11 +374,13 @@ impl App {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        self.drain();
+        self.drain(&ctx);
+        let is_podman = engine() == Engine::Podman;
+        if !is_podman && matches!(self.tab, Tab::Pods | Tab::Machines) { self.tab = Tab::Containers; }
         // Poll only the visible tab, and only while the window is focused: keeps CPU and RAM near zero.
         let focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
         let due = self.cfg.refresh > 0 && focused && self.last_fetch.elapsed() >= Duration::from_secs(self.cfg.refresh);
-        if self.tab != Tab::Settings && !self.fetching && (self.force || due || !self.data.contains_key(&self.tab)) {
+        if self.tab != Tab::Settings && !self.detecting && !self.fetching && (self.force || due || !self.data.contains_key(&self.tab)) {
             self.force = false;
             self.fetch(&ctx);
             // The footer totals live on every tab, but only Containers and System need them fresh.
@@ -370,6 +415,7 @@ impl eframe::App for App {
                 ui.label(RichText::new("Tender").size(20.0).strong().color(accent(dark)));
                 ui.add_space(14.0);
                 for (t, _, name) in TABS {
+                    if !is_podman && matches!(t, Tab::Pods | Tab::Machines) { continue; }
                     let label = if t == Tab::Containers && running > 0 { format!("{name}   {running}") } else { name.to_string() };
                     nav(ui, t, label, self.tab, &mut switch);
                 }
@@ -416,30 +462,41 @@ impl eframe::App for App {
                 egui::Frame::group(ui.style()).fill(AMBER.gamma_multiply(0.15)).show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(format!("Podman {} is available (you have {}).", u.latest, u.current)).color(AMBER));
+                        ui.label(RichText::new(format!("{} {} is available (you have {}).", engine().label(), u.latest, u.current)).color(AMBER));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if action(ui, "Later", "Hide until next launch", Tone::Neutral) { dismiss = true; }
-                            if action(ui, "Update", if cfg!(windows) { "Runs winget upgrade in a console window" } else { "Runs brew upgrade podman in Terminal" }, Tone::Primary) { podman::upgrade_cli(); }
+                            if action(ui, "Update", &podman::upgrade_hint(), Tone::Primary) { podman::upgrade_cli(); }
                             if action(ui, "What's new", "Open the release page", Tone::Neutral) { podman::open_url(&u.url); }
                         });
                     });
                 });
                 ui.add_space(6.0);
             }
+            if self.detecting && self.tab != Tab::Settings {
+                ui.horizontal(|ui| { ui.spinner(); ui.label("Looking for a container engine…"); });
+                return;
+            }
             if let Some(e) = &self.offline {
-                // Two very different first-run problems: no podman at all, or podman with no running machine.
-                let missing = e.starts_with("podman not found");
+                // Two very different first-run problems: no CLI at all, or a CLI with no engine to talk to.
+                let (cli, label) = (engine().cli(), engine().label());
+                let missing = e.starts_with(&format!("{cli} not found"));
                 egui::Frame::group(ui.style()).fill(RED.gamma_multiply(0.15)).show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    let msg = if missing { e.clone() } else { format!("Podman is not reachable: {}", e.lines().next().unwrap_or("")) };
+                    let msg = if missing { e.clone() } else { format!("{label} is not reachable: {}", e.lines().next().unwrap_or("")) };
                     ui.label(RichText::new(msg).color(RED));
+                    if missing {
+                        ui.label(RichText::new("Tender works with Podman, Docker and nerdctl. Pick one in Settings.").weak());
+                    } else if !is_podman {
+                        let start = if engine() == Engine::Docker { "Start Docker Desktop, Colima, OrbStack or Rancher Desktop" } else { "Start Rancher Desktop (containerd), Finch or Lima" };
+                        ui.label(RichText::new(format!("{start}, then Refresh.")).weak());
+                    }
                     ui.horizontal(|ui| {
                         if missing {
-                            if action(ui, "Open Settings", "Set the path to podman", Tone::Neutral) { switch = Some(Tab::Settings); }
-                        } else {
+                            if action(ui, "Open Settings", "Choose the engine or set the path to its CLI", Tone::Neutral) { switch = Some(Tab::Settings); }
+                        } else if is_podman {
                             if action(ui, "Start default machine", "podman machine start", Tone::Primary) { act = Some(Act::Exec(vec!["machine".into(), "start".into()])); }
                             if action(ui, "New machine", "Create a Podman machine", Tone::Neutral) { new_machine = true; }
-                        }
+                        } else if action(ui, "Refresh", "Try again", Tone::Primary) { self.force = true; }
                     });
                 });
             }
@@ -500,6 +557,7 @@ impl App {
         let mut changed = false;
         let mut reset = false;
         let mut test = false;
+        let mut repick = false;
         let mut set_theme: Option<bool> = None;
         let mut set_zoom: Option<f32> = None;
 
@@ -526,32 +584,54 @@ impl App {
                 }
             });
             ui.label(RichText::new("Only the open tab refreshes, and only while this window is focused. With Off, use the Refresh button.").weak().small());
-            if ui.checkbox(&mut self.cfg.check_updates, "Check for a new Podman version when the app starts").changed() {
+            if ui.checkbox(&mut self.cfg.check_updates, format!("Check for a new {} version when the app starts", engine().label())).changed() {
                 changed = true;
                 if !self.cfg.check_updates { self.update = None; }
             }
             ui.label(RichText::new("Contacts github.com once per launch; nothing about your machine or containers is sent.").weak().small());
         });
 
-        section(ui, "Podman", |ui| {
+        let label = engine().label();
+        section(ui, &format!("Container engine · {label}"), |ui| {
+            ui.horizontal(|ui| {
+                ui.label("Engine");
+                for (name, key) in [("Auto", "auto"), ("Podman", "podman"), ("Docker", "docker"), ("nerdctl", "nerdctl")] {
+                    if ui.selectable_label(self.cfg.engine == key, name).clicked() && self.cfg.engine != key {
+                        // A path belongs to one engine, so an explicit switch drops it.
+                        self.cfg.engine = key.into();
+                        self.cfg.path.clear();
+                        self.path_edit.clear();
+                        changed = true;
+                        repick = true;
+                    }
+                }
+            });
+            let now = if self.detecting { "Looking for a container engine…".to_string() } else { format!("Using {label}.") };
+            ui.label(RichText::new(format!("{now} Auto uses the first of Podman, Docker and nerdctl that can reach its engine.")).weak().small());
+            let cli = engine().cli();
             ui.horizontal(|ui| {
                 ui.label("Executable");
-                ui.add(egui::TextEdit::singleline(&mut self.podman_edit).hint_text("podman  (from PATH)").desired_width(300.0).margin(egui::Margin::symmetric(8, 5)));
-                if action(ui, "Apply", "Use this podman executable", Tone::Primary) {
-                    self.cfg.podman = self.podman_edit.trim().to_string();
-                    podman::set_binary(&self.cfg.podman);
+                ui.add(egui::TextEdit::singleline(&mut self.path_edit).hint_text(format!("{cli}  (found automatically)")).desired_width(300.0).margin(egui::Margin::symmetric(8, 5)));
+                if action(ui, "Apply", &format!("Use this {cli} executable"), Tone::Primary) {
+                    self.cfg.path = self.path_edit.trim().to_string();
                     changed = true;
+                    repick = true;
                     test = true;
                 }
-                if action(ui, "Test", "Run podman --version", Tone::Neutral) { test = true; }
+                if action(ui, "Test", &format!("Run {cli} --version"), Tone::Neutral) { test = true; }
             });
-            let exe = if cfg!(windows) { "podman.exe" } else { "podman" };
-            ui.label(RichText::new(format!("Tender only needs the Podman CLI ({exe}); the Podman Desktop app is not required. Leave empty to find podman automatically, or give the full path to {exe}.")).weak().small());
+            let exe = if cfg!(windows) { format!("{cli}.exe") } else { cli.to_string() };
+            let needs = match engine() {
+                Engine::Podman => "Tender only needs the Podman CLI; the Podman Desktop app is not required.",
+                Engine::Docker => "Tender only needs the Docker CLI and an engine to talk to (Docker Desktop, Colima, OrbStack or Rancher Desktop).",
+                Engine::Nerdctl => "Tender needs nerdctl, or Finch (give the path to finch). Rancher Desktop in containerd mode and Lima provide nerdctl.",
+            };
+            ui.label(RichText::new(format!("{needs} Leave empty to find {cli} automatically, or give the full path to {exe}.")).weak().small());
         });
 
         section(ui, "About", |ui| {
             ui.label(format!("Tender {}", env!("CARGO_PKG_VERSION")));
-            ui.label(RichText::new("A small native front end for the Podman CLI.").weak().small());
+            ui.label(RichText::new("A small native front end for the Podman, Docker and nerdctl CLIs.").weak().small());
             ui.add_space(4.0);
             if let Some(p) = Settings::path() { ui.label(RichText::new(format!("Settings file: {}", p.display())).weak().small()); }
             if action(ui, "Reset to defaults", "Restore every setting", Tone::Danger) { reset = true; }
@@ -559,8 +639,8 @@ impl App {
 
         if reset {
             self.cfg = Settings::default();
-            self.podman_edit.clear();
-            podman::set_binary("");
+            self.path_edit.clear();
+            repick = true;
             set_theme = Some(true);
             set_zoom = Some(1.0);
             changed = true;
@@ -568,6 +648,7 @@ impl App {
         if let Some(d) = set_theme { self.cfg.dark = d; apply_theme(&ctx, d); changed = true; }
         if let Some(z) = set_zoom { self.cfg.zoom = z; ctx.set_zoom_factor(z); changed = true; }
         if changed { self.cfg.save(); }
+        if repick { self.pick_engine(&ctx); }
         if test { self.exec(&ctx, vec!["--version".into()]); }
     }
 }
