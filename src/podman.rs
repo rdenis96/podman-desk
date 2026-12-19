@@ -141,6 +141,13 @@ fn wsl_distro(w: &[&str]) -> Option<String> {
     (!n.is_empty()).then_some(n)
 }
 
+/// wsl.exe writes its own messages in UTF-16LE (any language); text from a process inside the distro is UTF-8.
+#[cfg(any(test, windows))]
+fn wsl_text(b: &[u8]) -> String {
+    let t = if b.len() % 2 == 0 && b.contains(&0) { String::from_utf16_lossy(&b.chunks(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect::<Vec<_>>()) } else { String::from_utf8_lossy(b).into_owned() };
+    t.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}').to_string()
+}
+
 /// Stops the WSL distro behind the CLI. Engine services stop first, so containers shut down cleanly
 /// and keep their restart policy for the next start; then the distro, which also ends Tender's keep-alive.
 pub fn stop_wsl() -> Result<String, String> {
@@ -154,8 +161,7 @@ pub fn stop_wsl() -> Result<String, String> {
         let _ = Command::new("wsl.exe").args(["-d", &d, "-u", "root", "-e", "sh", "-c", services]).creation_flags(0x0800_0000).output();
         let o = Command::new("wsl.exe").args(["--terminate", &d]).creation_flags(0x0800_0000).output().map_err(|e| format!("Cannot run wsl.exe: {e}"))?;
         STARTED.lock().unwrap().clear(); // the next start brings the keep-alive back
-        // wsl.exe writes its own messages in UTF-16.
-        let text = String::from_utf8_lossy(&o.stdout).replace('\0', "").trim().to_string();
+        let text = wsl_text(&o.stdout);
         if o.status.success() { Ok(d) } else { Err(format!("Could not stop WSL distro {d}: {text}")) }
     }
     #[cfg(not(windows))]
@@ -645,6 +651,14 @@ mod tests {
         assert!(t.elapsed().as_secs() < 3);
         let mut c = if cfg!(windows) { let mut c = Command::new("cmd"); c.args(["/c", "echo", "hi"]); c } else { let mut c = Command::new("echo"); c.arg("hi"); c };
         assert_eq!(String::from_utf8_lossy(&output_within(&mut c, 10).unwrap().unwrap().stdout).trim(), "hi");
+    }
+
+    #[test]
+    fn wsl_output_is_decoded() {
+        let utf16: Vec<u8> = "Ошибка: нет\r\n".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        assert_eq!(wsl_text(&utf16), "Ошибка: нет");
+        assert_eq!(wsl_text("Ubuntu-24.04\n".as_bytes()), "Ubuntu-24.04");
+        assert_eq!(wsl_text("é\n".as_bytes()), "é"); // UTF-8 with no zero byte stays UTF-8
     }
 
     #[test]
