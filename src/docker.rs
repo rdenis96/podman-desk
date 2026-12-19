@@ -1,6 +1,7 @@
 //! Docker and nerdctl backend (also Finch, Rancher Desktop, Colima, OrbStack, Lima: they all expose one of the two CLIs).
 //! Both print one JSON object per line in their own field names. This turns that into the shapes the Podman views
 //! already read, so the screens do not care which CLI is behind them.
+use crate::i18n::tf;
 use crate::podman::{engine, parse_bytes, query as run, s};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -145,7 +146,7 @@ fn stats(rows: &[Value]) -> Value {
 
 /// Docker reports totals only: no free memory or CPU load, so the System page shows plain numbers instead of meters.
 fn info() -> Result<Value, String> {
-    let i: Value = serde_json::from_str(&run(&["info", "--format", "{{json .}}"])?).map_err(|e| format!("bad JSON from {}: {e}", engine().cli()))?;
+    let i: Value = serde_json::from_str(&run(&["info", "--format", "{{json .}}"])?).map_err(|e| tf!("bad JSON from {cli}: {error}", cli = engine().cli(), error = e))?;
     Ok(json!({
         "host": {
             "cpus": i["NCPU"], "memTotal": i["MemTotal"], "ociRuntime": { "name": i["DefaultRuntime"] }, "cgroupVersion": i["CgroupVersion"],
@@ -177,7 +178,7 @@ pub fn query(args: &[&str]) -> Result<Value, String> {
         ["stats", ..] => stats(&list(&["stats", "--no-stream"])?),
         _ => {
             let t = run(args)?;
-            if t.is_empty() { json!([]) } else { serde_json::from_str(&t).map_err(|e| format!("bad JSON from {}: {e}", engine().cli()))? }
+            if t.is_empty() { json!([]) } else { serde_json::from_str(&t).map_err(|e| tf!("bad JSON from {cli}: {error}", cli = engine().cli(), error = e))? }
         }
     })
 }

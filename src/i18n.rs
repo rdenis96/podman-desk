@@ -27,7 +27,7 @@ pub fn set(choice: &str) {
 }
 
 /// The active language's wording for an English text.
-pub fn t<'a>(english: &'a str) -> &'a str {
+pub fn t(english: &str) -> &str {
     TABLE.read().unwrap().as_ref().and_then(|m| m.get(english).copied()).unwrap_or(english)
 }
 

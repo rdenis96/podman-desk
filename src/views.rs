@@ -1,5 +1,6 @@
 //! One list view per tab. Every row is a rounded card: status dot, title + subtitle, actions on the right.
 use crate::podman::{ago, engine, first_name, human_size, ports, s, since, Stat};
+use crate::i18n::{t, tf};
 use crate::{Act, AMBER, GREEN, RED};
 use eframe::egui::{self, collapsing_header::CollapsingState, Align, Color32, Layout, RichText};
 use serde_json::Value;
@@ -79,21 +80,21 @@ fn cpu_text(c: f64) -> String { format!("{c:.1}%") }
 
 fn container_metrics(st: &Stat) -> Metrics {
     vec![
-        ("CPU", cpu_text(st.cpu)),
-        ("Mem", format!("{} ({:.1}%)", human_size(st.mem), st.mem_pct)),
-        ("PIDs", st.pids.to_string()),
-        ("Net in/out", format!("{} / {}", human_size(st.net.0), human_size(st.net.1))),
-        ("Disk r/w", format!("{} / {}", human_size(st.block.0), human_size(st.block.1))),
+        (t("CPU"), cpu_text(st.cpu)),
+        (t("Mem"), format!("{} ({:.1}%)", human_size(st.mem), st.mem_pct)),
+        (t("PIDs"), st.pids.to_string()),
+        (t("Net in/out"), format!("{} / {}", human_size(st.net.0), human_size(st.net.1))),
+        (t("Disk r/w"), format!("{} / {}", human_size(st.block.0), human_size(st.block.1))),
     ]
 }
 
 fn sum_metrics(members: &[&Stat]) -> Metrics {
-    let t = totals(members.iter().copied());
+    let tot = totals(members.iter().copied());
     vec![
-        ("CPU", cpu_text(t.cpu)),
-        ("Mem", human_size(t.mem)),
-        ("PIDs", t.pids.to_string()),
-        ("Net in/out", format!("{} / {}", human_size(t.net.0), human_size(t.net.1))),
+        (t("CPU"), cpu_text(tot.cpu)),
+        (t("Mem"), human_size(tot.mem)),
+        (t("PIDs"), tot.pids.to_string()),
+        (t("Net in/out"), format!("{} / {}", human_size(tot.net.0), human_size(tot.net.1))),
     ]
 }
 
@@ -160,14 +161,14 @@ fn note(ui: &mut egui::Ui, text: &str) {
 }
 
 fn empty(ui: &mut egui::Ui, n: usize) -> bool {
-    if n == 0 { note(ui, "Nothing here yet"); }
+    if n == 0 { note(ui, t("Nothing here yet")); }
     n == 0
 }
 
 /// The filter hid every row of a list that does have rows.
 fn no_match(ui: &mut egui::Ui, f: &str, n: usize) -> bool {
     let none = n == 0 && !f.is_empty();
-    if none { note(ui, &format!("Nothing matches “{f}”")); }
+    if none { note(ui, &tf!("Nothing matches “{filter}”", filter = f)); }
     none
 }
 
@@ -199,7 +200,7 @@ fn group_of(c: &Value) -> Option<String> {
         if let Some(v) = labels.get(k).and_then(Value::as_str) { return Some(v.to_string()); }
     }
     let pod = s(c, "PodName");
-    (!pod.is_empty()).then(|| format!("pod {pod}"))
+    (!pod.is_empty()).then(|| tf!("pod {pod}", pod = pod))
 }
 
 pub fn containers(ui: &mut egui::Ui, rows: &[Value], f: &str, stats: &Stats, act: &mut Option<Act>) {
@@ -230,7 +231,7 @@ fn group(ui: &mut egui::Ui, name: &str, members: &[&Value], stats: &Stats, act: 
     let ids: Vec<String> = members.iter().map(|c| s(c, "Id").to_string()).collect();
     let running = members.iter().filter(|c| s(c, "State") == "running").count();
     let color = if running == members.len() { GREEN } else if running == 0 { IDLE } else { AMBER };
-    let sub = format!("{} containers  ·  {} running", members.len(), running);
+    let sub = tf!("{n} containers  ·  {running} running", n = members.len(), running = running);
     card_frame(ui).show(ui, |ui| {
         ui.set_width(ui.available_width());
         let id = ui.make_persistent_id(("group", name));
@@ -239,13 +240,13 @@ fn group(ui: &mut egui::Ui, name: &str, members: &[&Value], stats: &Stats, act: 
                 dot(ui, color);
                 titles(ui, name, &sub, &sum_metrics(&members.iter().filter_map(|c| stat_of(stats, s(c, "Id"))).collect::<Vec<_>>()));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if danger(ui, "Remove all", "Remove every container in this group") {
-                        *act = Some(Act::Confirm(format!("Remove all {} containers in {name}? Their anonymous volumes go too; named volumes stay.", ids.len()), rm_args(&ids)));
+                    if danger(ui, t("Remove all"), t("Remove every container in this group")) {
+                        *act = Some(Act::Confirm(tf!("Remove all {n} containers in {name}? Their anonymous volumes go too; named volumes stay.", n = ids.len(), name = name), rm_args(&ids)));
                     }
-                    if running > 0 && btn(ui, "Stop all", "Stop the running containers") {
+                    if running > 0 && btn(ui, t("Stop all"), t("Stop the running containers")) {
                         *act = Some(Act::Exec(["stop"].map(String::from).into_iter().chain(strings(&ids)).collect()));
                     }
-                    if running < ids.len() && primary(ui, "Start all", "Start the stopped containers") {
+                    if running < ids.len() && primary(ui, t("Start all"), t("Start the stopped containers")) {
                         *act = Some(Act::Exec(["start"].map(String::from).into_iter().chain(strings(&ids)).collect()));
                     }
                 });
@@ -264,20 +265,20 @@ fn container_row(ui: &mut egui::Ui, c: &Value, stats: &Stats, act: &mut Option<A
     if !p.is_empty() { sub = format!("{sub}  ·  {p}"); }
     let started = c.get("StartedAt").and_then(Value::as_i64).unwrap_or(0);
     sub = if state == "running" && started > 0 {
-        format!("{sub}  ·  up {}", since(started))
+        tf!("{sub}  ·  up {time}", sub = sub, time = since(started))
     } else {
-        format!("{sub}  ·  created {}", ago(c.get("Created").and_then(Value::as_i64).unwrap_or(0)))
+        tf!("{sub}  ·  created {time}", sub = sub, time = ago(c.get("Created").and_then(Value::as_i64).unwrap_or(0)))
     };
     let metrics = if state == "running" { stat_of(stats, &id).map(container_metrics).unwrap_or_default() } else { vec![] };
     row_m(ui, Some(state_color(state)), &name, &sub, &metrics, |ui| {
-        if danger(ui, "Remove", "Remove container") { *act = Some(Act::Confirm(format!("Remove container {name}? Its anonymous volumes go too; named volumes stay."), rm_args(std::slice::from_ref(&id)))); }
-        if btn(ui, "Info", "Inspect") { *act = Some(Act::Inspect(name.clone(), vec!["inspect".into(), id.clone()])); }
-        if btn(ui, "Logs", "Show logs") { *act = Some(Act::Logs(id.clone())); }
+        if danger(ui, t("Remove"), t("Remove container")) { *act = Some(Act::Confirm(tf!("Remove container {name}? Its anonymous volumes go too; named volumes stay.", name = name), rm_args(std::slice::from_ref(&id)))); }
+        if btn(ui, t("Info"), t("Inspect")) { *act = Some(Act::Inspect(name.clone(), vec!["inspect".into(), id.clone()])); }
+        if btn(ui, t("Logs"), t("Show logs")) { *act = Some(Act::Logs(id.clone())); }
         if state == "running" {
-            if btn(ui, "Shell", "Open a shell in this container") { *act = Some(Act::Shell(id.clone())); }
-            if btn(ui, "Restart", "Restart") { *act = Some(Act::Exec(vec!["restart".into(), id.clone()])); }
-            if btn(ui, "Stop", "Stop") { *act = Some(Act::Exec(vec!["stop".into(), id.clone()])); }
-        } else if primary(ui, "Start", "Start") { *act = Some(Act::Exec(vec!["start".into(), id.clone()])); }
+            if btn(ui, t("Shell"), t("Open a shell in this container")) { *act = Some(Act::Shell(id.clone())); }
+            if btn(ui, t("Restart"), t("Restart")) { *act = Some(Act::Exec(vec!["restart".into(), id.clone()])); }
+            if btn(ui, t("Stop"), t("Stop")) { *act = Some(Act::Exec(vec!["stop".into(), id.clone()])); }
+        } else if primary(ui, t("Start"), t("Start")) { *act = Some(Act::Exec(vec!["start".into(), id.clone()])); }
     });
 }
 
@@ -303,9 +304,9 @@ pub fn images(ui: &mut egui::Ui, rows: &[Value], f: &str, act: &mut Option<Act>)
         // Remove by name when there is one: removing by id would delete every tag of the image.
         let target = if name == "<none>" { id.clone() } else { name.clone() };
         row(ui, None, &name, &sub, |ui| {
-            if danger(ui, "Remove", "Remove image") { *act = Some(Act::Confirm(format!("Remove image {name}?"), vec!["rmi".into(), target.clone()])); }
-            if btn(ui, "Info", "Inspect") { *act = Some(Act::Inspect(name.clone(), vec!["image".into(), "inspect".into(), id.clone()])); }
-            if primary(ui, "Run", "Run a container from this image") { *act = Some(Act::Run(target.clone())); }
+            if danger(ui, t("Remove"), t("Remove image")) { *act = Some(Act::Confirm(tf!("Remove image {name}?", name = name), vec!["rmi".into(), target.clone()])); }
+            if btn(ui, t("Info"), t("Inspect")) { *act = Some(Act::Inspect(name.clone(), vec!["image".into(), "inspect".into(), id.clone()])); }
+            if primary(ui, t("Run"), t("Run a container from this image")) { *act = Some(Act::Run(target.clone())); }
         });
     }
 }
@@ -317,7 +318,7 @@ pub fn volumes(ui: &mut egui::Ui, rows: &[Value], f: &str, act: &mut Option<Act>
     for v in hits {
         let name = s(v, "Name").to_string();
         row(ui, None, &name, &format!("{}  ·  {}", s(v, "Driver"), s(v, "Mountpoint")), |ui| {
-            if danger(ui, "Remove", "Remove volume") { *act = Some(Act::Confirm(format!("Remove volume {name}? Its data is lost."), vec!["volume".into(), "rm".into(), name.clone()])); }
+            if danger(ui, t("Remove"), t("Remove volume")) { *act = Some(Act::Confirm(tf!("Remove volume {name}? Its data is lost.", name = name), vec!["volume".into(), "rm".into(), name.clone()])); }
         });
     }
 }
@@ -331,9 +332,9 @@ pub fn networks(ui: &mut egui::Ui, rows: &[Value], f: &str, act: &mut Option<Act
     if no_match(ui, f, hits.len()) { return; }
     for n in hits {
         let name = s(n, "name").to_string();
-        let sub = format!("{}  ·  {}", s(n, "driver"), n.pointer("/subnets/0/subnet").and_then(Value::as_str).unwrap_or("no subnet"));
+        let sub = format!("{}  ·  {}", s(n, "driver"), n.pointer("/subnets/0/subnet").and_then(Value::as_str).unwrap_or(t("no subnet")));
         row(ui, None, &name, &sub, |ui| {
-            if !BUILT_IN_NETWORKS.contains(&name.as_str()) && danger(ui, "Remove", "Remove network") { *act = Some(Act::Confirm(format!("Remove network {name}?"), vec!["network".into(), "rm".into(), name.clone()])); }
+            if !BUILT_IN_NETWORKS.contains(&name.as_str()) && danger(ui, t("Remove"), t("Remove network")) { *act = Some(Act::Confirm(tf!("Remove network {name}?", name = name), vec!["network".into(), "rm".into(), name.clone()])); }
         });
     }
 }
@@ -345,11 +346,11 @@ pub fn pods(ui: &mut egui::Ui, rows: &[Value], f: &str, act: &mut Option<Act>) {
     for p in hits {
         let (id, st, name) = (s(p, "Id").to_string(), s(p, "Status"), s(p, "Name").to_string());
         let n = p.get("Containers").and_then(Value::as_array).map_or(0, Vec::len);
-        row(ui, Some(if st == "Running" { GREEN } else if st == "Exited" { IDLE } else { AMBER }), &name, &format!("{st}  ·  {n} containers"), |ui| {
-            if danger(ui, "Remove", "Remove pod and its containers") { *act = Some(Act::Confirm(format!("Remove pod {name} and its containers?"), vec!["pod".into(), "rm".into(), "-f".into(), id.clone()])); }
+        row(ui, Some(if st == "Running" { GREEN } else if st == "Exited" { IDLE } else { AMBER }), &name, &tf!("{status}  ·  {n} containers", status = st, n = n), |ui| {
+            if danger(ui, t("Remove"), t("Remove pod and its containers")) { *act = Some(Act::Confirm(tf!("Remove pod {name} and its containers?", name = name), vec!["pod".into(), "rm".into(), "-f".into(), id.clone()])); }
             if st == "Running" {
-                if btn(ui, "Stop", "Stop") { *act = Some(Act::Exec(vec!["pod".into(), "stop".into(), id.clone()])); }
-            } else if primary(ui, "Start", "Start") { *act = Some(Act::Exec(vec!["pod".into(), "start".into(), id.clone()])); }
+                if btn(ui, t("Stop"), t("Stop")) { *act = Some(Act::Exec(vec!["pod".into(), "stop".into(), id.clone()])); }
+            } else if primary(ui, t("Start"), t("Start")) { *act = Some(Act::Exec(vec!["pod".into(), "start".into(), id.clone()])); }
         });
     }
 }
@@ -360,14 +361,14 @@ pub fn machines(ui: &mut egui::Ui, rows: &[Value], act: &mut Option<Act>) {
         let name = s(m, "Name").trim_end_matches('*').to_string();
         let up = m.get("Running").and_then(Value::as_bool).unwrap_or(false);
         let bytes = |k| s(m, k).parse::<u64>().unwrap_or(0);
-        let sub = format!("{}  ·  {} CPUs  ·  {} memory  ·  {} disk", s(m, "VMType"), m.get("CPUs").and_then(Value::as_u64).unwrap_or(0), human_size(bytes("Memory")), human_size(bytes("DiskSize")));
+        let sub = tf!("{vm}  ·  {cpus} CPUs  ·  {mem} memory  ·  {disk} disk", vm = s(m, "VMType"), cpus = m.get("CPUs").and_then(Value::as_u64).unwrap_or(0), mem = human_size(bytes("Memory")), disk = human_size(bytes("DiskSize")));
         row(ui, Some(if up { GREEN } else { IDLE }), &name, &sub, |ui| {
-            if danger(ui, "Delete", "Delete the machine and everything inside it") {
-                *act = Some(Act::Confirm(format!("Delete machine {name}? Every container, image and volume inside it is lost for good."), vec!["machine".into(), "rm".into(), "-f".into(), name.clone()]));
+            if danger(ui, t("Delete"), t("Delete the machine and everything inside it")) {
+                *act = Some(Act::Confirm(tf!("Delete machine {name}? Every container, image and volume inside it is lost for good.", name = name), vec!["machine".into(), "rm".into(), "-f".into(), name.clone()]));
             }
             if up {
-                if danger(ui, "Stop", "Stop the machine (stops all its containers)") { *act = Some(Act::Confirm(format!("Stop machine {name}? Every container in it stops."), vec!["machine".into(), "stop".into(), name.clone()])); }
-            } else if primary(ui, "Start", "Start the machine") { *act = Some(Act::Exec(vec!["machine".into(), "start".into(), name.clone()])); }
+                if danger(ui, t("Stop"), t("Stop the machine (stops all its containers)")) { *act = Some(Act::Confirm(tf!("Stop machine {name}? Every container in it stops.", name = name), vec!["machine".into(), "stop".into(), name.clone()])); }
+            } else if primary(ui, t("Start"), t("Start the machine")) { *act = Some(Act::Exec(vec!["machine".into(), "start".into(), name.clone()])); }
         });
     }
 }
@@ -419,7 +420,7 @@ fn kv(ui: &mut egui::Ui, id: &str, rows: &[(&str, String)]) {
 }
 
 pub fn system(ui: &mut egui::Ui, data: Option<&Value>, stats: &Stats, hist: &VecDeque<(f64, u64)>, act: &mut Option<Act>) {
-    let Some(d) = data else { ui.label("Loading…"); return; };
+    let Some(d) = data else { ui.label(t("Loading…")); return; };
     let host = &d["info"]["host"];
     let n = |k: &str| host[k].as_u64().unwrap_or(0);
     let (cores, mem_total, mem_avail, swap_total, swap_free) = (n("cpus").max(1), n("memTotal"), n("memAvailable"), n("swapTotal"), n("swapFree"));
@@ -429,56 +430,58 @@ pub fn system(ui: &mut egui::Ui, data: Option<&Value>, stats: &Stats, hist: &Vec
     let version = text("/version");
     let version = version.split_once(" version ").map_or(version.as_str(), |v| v.1).split(',').next().unwrap_or("").to_string();
     let uptime = host["uptime"].as_str().map(|u| u.split(" (").next().unwrap_or(u).to_string());
-    section(ui, "Engine", |ui| {
+    section(ui, t("Engine"), |ui| {
         let mut rows = vec![
             (engine().label(), version),
-            ("Runtime", format!("{} · cgroups {}", host["ociRuntime"]["name"].as_str().unwrap_or("-"), host["cgroupVersion"].as_str().unwrap_or("-"))),
-            ("System", format!("{} {} · {} · {}", host["distribution"]["distribution"].as_str().unwrap_or(""), host["distribution"]["version"].as_str().unwrap_or(""), host["arch"].as_str().unwrap_or(""), host["kernel"].as_str().unwrap_or(""))),
-            ("Storage", text("/info/store/graphRoot")),
+            (t("Runtime"), format!("{} · cgroups {}", host["ociRuntime"]["name"].as_str().unwrap_or("-"), host["cgroupVersion"].as_str().unwrap_or("-"))),
+            (t("System"), format!("{} {} · {} · {}", host["distribution"]["distribution"].as_str().unwrap_or(""), host["distribution"]["version"].as_str().unwrap_or(""), host["arch"].as_str().unwrap_or(""), host["kernel"].as_str().unwrap_or(""))),
+            (t("Storage"), text("/info/store/graphRoot")),
         ];
-        if let Some(u) = uptime { rows.insert(3, ("Uptime", u)); }
+        if let Some(u) = uptime { rows.insert(3, (t("Uptime"), u)); }
         kv(ui, "engine", &rows);
-        if crate::podman::is_wsl() && danger(ui, "Stop WSL distro", "Stop the distro the engine runs in, and its containers") { *act = Some(Act::StopWsl); }
+        if crate::podman::is_wsl() && danger(ui, t("Stop WSL distro"), t("Stop the distro the engine runs in, and its containers")) { *act = Some(Act::StopWsl); }
     });
 
     // Docker and nerdctl report totals only (no free memory, CPU load or uptime): plain numbers instead of meters.
     let live = host.get("memAvailable").is_some();
-    section(ui, if live { "Podman VM resources" } else { "Engine resources" }, |ui| {
+    section(ui, if live { t("Podman VM resources") } else { t("Engine resources") }, |ui| {
         if !live {
-            kv(ui, "res", &[("CPU cores", cores.to_string()), ("Memory", human_size(mem_total))]);
+            kv(ui, "res", &[(t("CPU cores"), cores.to_string()), (t("Memory"), human_size(mem_total))]);
             return;
         }
         let busy = 100.0 - host["cpuUtilization"]["idlePercent"].as_f64().unwrap_or(100.0);
-        meter(ui, &format!("CPU · {cores} cores"), &format!("{busy:.1}% busy"), busy / 100.0);
+        let pct = format!("{busy:.1}");
+        meter(ui, &tf!("CPU · {cores} cores", cores = cores), &tf!("{pct}% busy", pct = pct), busy / 100.0);
         let used = mem_total.saturating_sub(mem_avail);
-        meter(ui, "Memory", &format!("{} of {}", human_size(used), human_size(mem_total)), used as f64 / mem_total.max(1) as f64);
+        meter(ui, t("Memory"), &tf!("{used} of {total}", used = human_size(used), total = human_size(mem_total)), used as f64 / mem_total.max(1) as f64);
         if swap_total > 0 {
             let su = swap_total.saturating_sub(swap_free);
-            meter(ui, "Swap", &format!("{} of {}", human_size(su), human_size(swap_total)), su as f64 / swap_total as f64);
+            meter(ui, t("Swap"), &tf!("{used} of {total}", used = human_size(su), total = human_size(swap_total)), su as f64 / swap_total as f64);
         }
     });
 
-    let t = totals(stats.values());
-    section(ui, "Containers right now", |ui| {
+    let tot = totals(stats.values());
+    section(ui, t("Containers right now"), |ui| {
+        let cpu_pct = format!("{:.1}", tot.cpu);
         kv(ui, "totals", &[
-            ("Running", t.n.to_string()),
-            ("CPU", format!("{:.1}% of {} cores", t.cpu, cores)),
-            ("Memory", format!("{} of {}", human_size(t.mem), human_size(t.mem_limit.max(mem_total)))),
-            ("Processes", t.pids.to_string()),
-            ("Network in / out", format!("{} / {}", human_size(t.net.0), human_size(t.net.1))),
-            ("Disk read / write", format!("{} / {}", human_size(t.block.0), human_size(t.block.1))),
+            (t("Running"), tot.n.to_string()),
+            (t("CPU"), tf!("{pct}% of {cores} cores", pct = cpu_pct, cores = cores)),
+            (t("Memory"), tf!("{used} of {total}", used = human_size(tot.mem), total = human_size(tot.mem_limit.max(mem_total)))),
+            (t("Processes"), tot.pids.to_string()),
+            (t("Network in / out"), format!("{} / {}", human_size(tot.net.0), human_size(tot.net.1))),
+            (t("Disk read / write"), format!("{} / {}", human_size(tot.block.0), human_size(tot.block.1))),
         ]);
         let cpu: Vec<f64> = hist.iter().map(|h| h.0).collect();
         let mem: Vec<f64> = hist.iter().map(|h| h.1 as f64).collect();
         let cmax = cpu.iter().cloned().fold(10.0, f64::max);
         let mmax = mem.iter().cloned().fold(64.0e6, f64::max);
-        spark(ui, "CPU history", &format!("{:.1}%", t.cpu), &cpu, cmax, GREEN);
-        spark(ui, "Memory history", &human_size(t.mem), &mem, mmax, Color32::from_rgb(120, 140, 255));
+        spark(ui, t("CPU history"), &format!("{:.1}%", tot.cpu), &cpu, cmax, GREEN);
+        spark(ui, t("Memory history"), &human_size(tot.mem), &mem, mmax, Color32::from_rgb(120, 140, 255));
     });
 
-    section(ui, "Disk usage", |ui| {
+    section(ui, t("Disk usage"), |ui| {
         egui::Grid::new("df").num_columns(4).spacing([28.0, 6.0]).show(ui, |ui| {
-            for h in ["", "In use / total", "Size", "Reclaimable"] { ui.label(RichText::new(h).weak().small()); }
+            for h in ["", t("In use / total"), t("Size"), t("Reclaimable")] { ui.label(RichText::new(h).weak().small()); }
             ui.end_row();
             for r in d["df"].as_array().map(Vec::as_slice).unwrap_or(&[]) {
                 ui.label(s(r, "Type"));
@@ -490,14 +493,14 @@ pub fn system(ui: &mut egui::Ui, data: Option<&Value>, stats: &Stats, hist: &Vec
         });
     });
 
-    ui.label(RichText::new("CLEAN UP").weak().small());
+    ui.label(RichText::new(t("Clean up").to_uppercase()).weak().small());
     for (label, msg, args) in [
-        ("Remove stopped containers", "Remove all stopped containers?", vec!["container", "prune", "-f"]),
-        ("Remove unused images", "Remove all unused images?", vec!["image", "prune", "-a", "-f"]),
-        ("Remove unused volumes", "Remove all unused volumes? Their data is lost.", vec!["volume", "prune", "-f"]),
+        (t("Remove stopped containers"), t("Remove all stopped containers?"), vec!["container", "prune", "-f"]),
+        (t("Remove unused images"), t("Remove all unused images?"), vec!["image", "prune", "-a", "-f"]),
+        (t("Remove unused volumes"), t("Remove all unused volumes? Their data is lost."), vec!["volume", "prune", "-f"]),
     ] {
         row(ui, None, label, "", |ui| {
-            if danger(ui, "Clean up", label) { *act = Some(Act::Confirm(msg.into(), args.iter().map(|a| a.to_string()).collect())); }
+            if danger(ui, t("Clean up"), label) { *act = Some(Act::Confirm(msg.into(), args.iter().map(|a| a.to_string()).collect())); }
         });
     }
 }
