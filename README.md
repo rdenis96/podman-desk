@@ -62,6 +62,8 @@ cargo test
 cargo build --release   # target/release/tender  (tender.exe on Windows)
 ```
 
+`cargo test` needs no container engine: it builds `examples/fake_engine.rs`, a stand-in CLI that answers from `tests/fixtures/<engine>.txt`, and drives the real backend against it. To cover a new command, add its `> <args>` block to the fixture.
+
 Settings are stored in `%APPDATA%\Tender\settings.json` on Windows and `~/Library/Application Support/Tender/settings.json` on macOS.
 
 ## Contributing

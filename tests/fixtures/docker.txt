@@ -1,0 +1,31 @@
+# Canned docker CLI output for examples/fake_engine.rs. ps and stats lines recorded from Docker CLI 29.10; the rest follow its formats.
+> --version
+Docker version 29.1.0, build 1234567
+> ps -a --no-trunc --format {{json .}}
+{"Command":"\"/venv/bin/python /a…\"","CreatedAt":"2026-12-19 11:33:53 +0200 EET","ID":"d6d2349368cc5691a101b925dc27f82b174b29f67f89cbfe166446d85b08b94e","Image":"localhost/food-tracker-collector:latest","Labels":"com.docker.compose.project=foodtracker,com.docker.compose.service=collector","Names":"food-tracker-collector","Ports":"127.0.0.1:5432-\u003e5432/tcp, [::]:5432-\u003e5432/tcp","State":"running","Status":"Up 2 hours"}
+{"Command":"\"nginx -g 'daemon of…\"","CreatedAt":"2026-12-18 09:00:00 +0200 EET","ID":"aa11bb22cc33dd44ee55ff6600112233445566778899aabbccddeeff00112233","Image":"nginx:1.27","Labels":"","Names":"web","Ports":"0.0.0.0:18090-18092-\u003e80-82/tcp, 0.0.0.0:53-\u003e53/udp","State":"exited","Status":"Exited (0) 3 hours ago"}
+> images --no-trunc --format {{json .}}
+{"ID":"sha256:aaa","Repository":"postgres","Tag":"17","Size":"479MB","CreatedAt":"2026-11-24 06:30:34 +0200 EET"}
+{"ID":"sha256:aaa","Repository":"postgres","Tag":"latest","Size":"479MB","CreatedAt":"2026-11-24 06:30:34 +0200 EET"}
+{"ID":"sha256:bbb","Repository":"<none>","Tag":"<none>","Size":"1.5GiB","CreatedAt":""}
+> volume ls --format {{json .}}
+{"Driver":"local","Labels":"","Links":"N/A","Mountpoint":"/var/lib/docker/volumes/pgdata/_data","Name":"pgdata","Scope":"local","Size":"N/A"}
+> network ls --format {{json .}}
+{"CreatedAt":"2026-12-01 10:00:00 +0200 EET","Driver":"bridge","ID":"1f2e3d4c5b6a","IPv6":"false","Internal":"false","Labels":"","Name":"bridge","Scope":"local"}
+{"CreatedAt":"2026-12-01 10:00:00 +0200 EET","Driver":"host","ID":"6a5b4c3d2e1f","IPv6":"false","Internal":"false","Labels":"","Name":"host","Scope":"local"}
+> network inspect bridge host
+[{"Name":"bridge","IPAM":{"Config":[{"Subnet":"172.17.0.0/16","Gateway":"172.17.0.1"}]}},{"Name":"host","IPAM":{"Config":[]}}]
+> stats --no-stream --format {{json .}}
+{"BlockIO":"15.6MB / 28.7kB","CPUPerc":"1.50%","Container":"d6d2349368cc5691a101b925dc27f82b174b29f67f89cbfe166446d85b08b94e","ID":"d6d2349368cc","MemPerc":"0.06%","MemUsage":"8.809MiB / 15.47GiB","Name":"food-tracker-collector","NetIO":"53.7kB / 6.61kB","PIDs":"1"}
+> info --format {{json .}}
+{"NCPU":8,"MemTotal":16608509952,"DefaultRuntime":"runc","CgroupVersion":"2","OperatingSystem":"Docker Desktop","OSVersion":"","Architecture":"x86_64","KernelVersion":"6.6.87.2-microsoft-standard-WSL2","DockerRootDir":"/var/lib/docker"}
+> system df --format {{json .}}
+{"Active":"1","Reclaimable":"0B (0%)","Size":"479MB","TotalCount":"2","Type":"Images"}
+{"Active":"1","Reclaimable":"0B (0%)","Size":"12kB","TotalCount":"2","Type":"Containers"}
+> logs --tail 500 -t d6d2349368cc5691a101b925dc27f82b174b29f67f89cbfe166446d85b08b94e
+2026-12-19T09:33:54.000000001Z collector started
+2026-12-19T09:33:56.000000001Z listening on 5432
+> rm -f -v aa11bb22cc33dd44ee55ff6600112233445566778899aabbccddeeff00112233
+aa11bb22cc33dd44ee55ff6600112233445566778899aabbccddeeff00112233
+!> rm -f -v missing
+Error response from daemon: No such container: missing
