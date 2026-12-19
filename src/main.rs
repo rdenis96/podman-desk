@@ -136,7 +136,7 @@ struct App {
     stats: Stats,
     hist: VecDeque<(f64, u64)>,
     busy: usize,
-    status: Option<(bool, String)>,
+    status: Option<(bool, String, Instant)>,
     offline: Option<String>,
     viewer: Option<Viewer>,
     confirm: Option<(String, Vec<String>)>,
@@ -354,18 +354,18 @@ impl App {
                     self.busy = self.busy.saturating_sub(1);
                     self.upgrading = None;
                     if r.is_ok() { self.update = None; self.force = true; }
-                    self.status = Some((r.is_ok(), r.unwrap_or_else(|e| e)));
+                    self.status = Some((r.is_ok(), r.unwrap_or_else(|e| e), Instant::now()));
                 }
                 Msg::Done(r) => {
                     self.busy = self.busy.saturating_sub(1);
-                    self.status = Some(match r { Ok(m) => (true, m), Err(e) => (false, e) });
+                    self.status = Some(match r { Ok(m) => (true, m, Instant::now()), Err(e) => (false, e, Instant::now()) });
                     self.force = true; // refresh right away
                 }
                 Msg::WslStopped(r) => {
                     self.busy = self.busy.saturating_sub(1);
                     match r {
-                        Ok(d) => { self.data.clear(); self.stats.clear(); self.offline = None; self.status = Some((true, format!("Stopped WSL distro {d}"))); self.wsl_stopped = Some(d); }
-                        Err(e) => self.status = Some((false, e)),
+                        Ok(d) => { self.data.clear(); self.stats.clear(); self.offline = None; self.status = Some((true, format!("Stopped WSL distro {d}"), Instant::now())); self.wsl_stopped = Some(d); }
+                        Err(e) => self.status = Some((false, e, Instant::now())),
                     }
                 }
                 Msg::Engine(e) => {
@@ -410,6 +410,8 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.drain(&ctx);
+        // Successes fade; errors stay (they have a Details button). The 1 s repaint below makes this happen while idle. "Updating…" lasts as long as the update.
+        if self.upgrading.is_none() && self.status.as_ref().is_some_and(|(ok, _, at)| *ok && at.elapsed() >= Duration::from_secs(6)) { self.status = None; }
         let is_podman = engine() == Engine::Podman;
         if !is_podman && matches!(self.tab, Tab::Pods | Tab::Machines) { self.tab = Tab::Containers; }
         // Poll only the visible tab, and only while the window is focused: keeps CPU and RAM near zero.
@@ -480,10 +482,11 @@ impl eframe::App for App {
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                         if self.busy > 0 { ui.spinner(); ui.label("Working…"); }
                         match &self.status {
-                            Some((ok, m)) => {
+                            Some((ok, m, _)) => {
                                 if !*ok && action(ui, "Details", "Show the full error", Tone::Neutral) { details = Some(m.clone()); }
                                 ui.add(egui::Label::new(RichText::new(m.lines().next().unwrap_or("")).color(if *ok { GREEN } else { RED })).truncate());
                             }
+                            None if self.offline.is_some() => { ui.label(RichText::new(format!("{} not reachable", engine().label())).color(RED)); }
                             None => { ui.label(RichText::new("Ready").weak()); }
                         }
                     });
@@ -606,7 +609,7 @@ impl eframe::App for App {
         if upgrade {
             self.update = None; // hides the button while it runs, so it cannot start twice
             self.busy += 1;
-            self.status = Some((true, format!("Updating {}…", engine().label())));
+            self.status = Some((true, format!("Updating {}…", engine().label()), Instant::now()));
             self.upgrading = Some("Starting…".into());
             let (tx, ctx) = (self.tx.clone(), ctx.clone());
             std::thread::spawn(move || {
