@@ -129,6 +129,8 @@ struct App {
     tab: Tab,
     data: HashMap<Tab, Value>,
     filter: String,
+    /// Not saved: the Containers pills start at All on every launch.
+    state_filter: StateFilter,
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
     last_fetch: Instant,
@@ -216,7 +218,7 @@ impl App {
         let (tx, rx) = channel();
         let mut app = Self {
             update: None,
-            tab: Tab::Containers, data: HashMap::new(), filter: String::new(), tx, rx,
+            tab: Tab::Containers, data: HashMap::new(), filter: String::new(), state_filter: StateFilter::default(), tx, rx,
             last_fetch: Instant::now(), force: true, fetching: false, stats_fetching: false, last_stats: Instant::now(), stats: Stats::new(), hist: VecDeque::new(), busy: 0, status: None,
             offline: None, viewer: None, confirm: None, run: None, machine: None, ask: None,
             path_edit: cfg.path.clone(), cfg, detecting: false, update_checked: false, wsl_stopped: None, upgrading: None,
@@ -600,9 +602,10 @@ impl eframe::App for App {
                 return;
             }
             if self.offline.is_some() { return; } // do not show stale rows under the error banner
+            if self.tab == Tab::Containers && !rows.is_empty() { pills(ui, rows, &mut self.state_filter); }
             egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| match self.tab {
                 Tab::Settings => {}
-                Tab::Containers => containers(ui, rows, &f, &self.stats, &mut act),
+                Tab::Containers => containers(ui, rows, &f, self.state_filter, &self.stats, &mut act),
                 Tab::Images => images(ui, rows, &f, &mut act),
                 Tab::Volumes => volumes(ui, rows, &f, &mut act),
                 Tab::Networks => networks(ui, rows, &f, &mut act),

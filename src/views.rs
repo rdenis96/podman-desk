@@ -186,6 +186,35 @@ fn no_match(ui: &mut egui::Ui, f: &str, n: usize) -> bool {
 
 fn short(id: &str) -> &str { &id[..12.min(id.len())] }
 
+/// The pills above the container list. Running = State "running"; Failed = `failed`; Stopped = everything else.
+#[derive(Clone, Copy, PartialEq, Default, Debug)]
+pub enum StateFilter { #[default] All, Running, Stopped, Failed }
+
+impl StateFilter {
+    const ALL: [Self; 4] = [Self::All, Self::Running, Self::Stopped, Self::Failed];
+
+    fn name(self) -> &'static str {
+        match self { Self::All => t("All"), Self::Running => t("Running"), Self::Stopped => t("Stopped"), Self::Failed => t("Failed") }
+    }
+
+    /// The one pill (other than All) a container counts under.
+    fn of(c: &Value) -> Self {
+        if s(c, "State") == "running" { Self::Running } else if failed(c) { Self::Failed } else { Self::Stopped }
+    }
+
+    fn matches(self, c: &Value) -> bool { self == Self::All || self == Self::of(c) }
+}
+
+/// All / Running / Stopped / Failed, each with its count.
+pub fn pills(ui: &mut egui::Ui, rows: &[Value], cur: &mut StateFilter) {
+    ui.horizontal(|ui| {
+        for p in StateFilter::ALL {
+            let n = rows.iter().filter(|c| p.matches(c)).count();
+            if ui.selectable_label(*cur == p, format!("{} {n}", p.name())).clicked() { *cur = p; }
+        }
+    });
+}
+
 /// Exit code of an exited container; None while it runs or was never started.
 fn exit_code(c: &Value) -> Option<i64> {
     (s(c, "State") == "exited").then(|| c.get("ExitCode").and_then(Value::as_i64).unwrap_or(0))
@@ -227,13 +256,14 @@ fn group_of(c: &Value) -> Option<String> {
 /// What the filter searches: name, image and published ports (so 5432 finds the database).
 fn container_text(c: &Value) -> String { format!("{} {} {}", first_name(c), s(c, "Image"), ports(c)) }
 
-pub fn containers(ui: &mut egui::Ui, rows: &[Value], f: &str, stats: &Stats, act: &mut Option<Act>) {
+pub fn containers(ui: &mut egui::Ui, rows: &[Value], f: &str, state: StateFilter, stats: &Stats, act: &mut Option<Act>) {
     if empty(ui, rows.len()) { return; }
     let mut order: Vec<String> = vec![];
     let mut groups: HashMap<String, Vec<&Value>> = HashMap::new();
     let mut singles: Vec<&Value> = vec![];
-    let hits: Vec<&Value> = shown(rows, f, container_text).collect();
-    if no_match(ui, f, hits.len()) { return; }
+    let hits: Vec<&Value> = shown(rows, f, container_text).filter(|c| state.matches(c)).collect();
+    // With no text typed, the note names the pill instead.
+    if no_match(ui, if f.is_empty() && state != StateFilter::All { state.name() } else { f }, hits.len()) { return; }
     for c in hits {
         match group_of(c) {
             Some(g) => {
@@ -539,6 +569,15 @@ mod tests {
         let c = json!({ "Names": ["web"], "Image": "nginx", "Ports": [{ "host_port": 18090, "container_port": 80, "range": 3, "protocol": "tcp" }, { "host_port": 5432, "container_port": 5432 }] });
         let hit = |f: &str| shown(std::slice::from_ref(&c), f, container_text).count() == 1;
         assert!(hit("5432") && hit("18090") && hit("web") && hit("nginx") && !hit("9999"));
+    }
+
+    #[test]
+    fn pills_classify_every_container_once() {
+        let c = |state: &str, code: i64| json!({ "State": state, "ExitCode": code });
+        let rows = [c("running", 0), c("exited", 0), c("exited", 137), c("exited", 143), c("exited", 1), c("created", 0), c("paused", 0)];
+        let count = |p: StateFilter| rows.iter().filter(|r| p.matches(r)).count();
+        assert_eq!([StateFilter::All, StateFilter::Running, StateFilter::Stopped, StateFilter::Failed].map(count), [7, 1, 5, 1]);
+        assert_eq!(StateFilter::of(&rows[4]), StateFilter::Failed);
     }
 
     #[test]
