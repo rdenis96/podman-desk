@@ -154,12 +154,21 @@ pub fn section(ui: &mut egui::Ui, title: &str, body: impl FnOnce(&mut egui::Ui))
     ui.add_space(10.0);
 }
 
+fn note(ui: &mut egui::Ui, text: &str) {
+    ui.add_space(60.0);
+    ui.vertical_centered(|ui| ui.label(RichText::new(text).weak().size(15.0)));
+}
+
 fn empty(ui: &mut egui::Ui, n: usize) -> bool {
-    if n == 0 {
-        ui.add_space(60.0);
-        ui.vertical_centered(|ui| ui.label(RichText::new("Nothing here yet").weak().size(15.0)));
-    }
+    if n == 0 { note(ui, "Nothing here yet"); }
     n == 0
+}
+
+/// The filter hid every row of a list that does have rows.
+fn no_match(ui: &mut egui::Ui, f: &str, n: usize) -> bool {
+    let none = n == 0 && !f.is_empty();
+    if none { note(ui, &format!("Nothing matches “{f}”")); }
+    none
 }
 
 fn short(id: &str) -> &str { &id[..12.min(id.len())] }
@@ -195,7 +204,9 @@ pub fn containers(ui: &mut egui::Ui, rows: &[Value], f: &str, stats: &Stats, act
     let mut order: Vec<String> = vec![];
     let mut groups: HashMap<String, Vec<&Value>> = HashMap::new();
     let mut singles: Vec<&Value> = vec![];
-    for c in shown(rows, f, |c| format!("{} {}", first_name(c), s(c, "Image"))) {
+    let hits: Vec<&Value> = shown(rows, f, |c| format!("{} {}", first_name(c), s(c, "Image"))).collect();
+    if no_match(ui, f, hits.len()) { return; }
+    for c in hits {
         match group_of(c) {
             Some(g) => {
                 if !groups.contains_key(&g) { order.push(g.clone()); }
@@ -282,6 +293,7 @@ pub fn images(ui: &mut egui::Ui, rows: &[Value], f: &str, act: &mut Option<Act>)
         })
         .filter(|(_, name)| f.is_empty() || name.to_lowercase().contains(f))
         .collect();
+    if no_match(ui, f, tags.len()) { return; }
     for (i, name) in tags {
         let id = s(i, "Id").to_string();
         let sub = format!("{}  ·  {}  ·  {}", short(&id), human_size(i.get("Size").and_then(Value::as_u64).unwrap_or(0)), ago(i.get("Created").and_then(Value::as_i64).unwrap_or(0)));
@@ -297,7 +309,9 @@ pub fn images(ui: &mut egui::Ui, rows: &[Value], f: &str, act: &mut Option<Act>)
 
 pub fn volumes(ui: &mut egui::Ui, rows: &[Value], f: &str, act: &mut Option<Act>) {
     if empty(ui, rows.len()) { return; }
-    for v in shown(rows, f, |v| s(v, "Name").to_string()) {
+    let hits: Vec<&Value> = shown(rows, f, |v| s(v, "Name").to_string()).collect();
+    if no_match(ui, f, hits.len()) { return; }
+    for v in hits {
         let name = s(v, "Name").to_string();
         row(ui, None, &name, &format!("{}  ·  {}", s(v, "Driver"), s(v, "Mountpoint")), |ui| {
             if danger(ui, "Remove", "Remove volume") { *act = Some(Act::Confirm(format!("Remove volume {name}? Its data is lost."), vec!["volume".into(), "rm".into(), name.clone()])); }
@@ -310,7 +324,9 @@ const BUILT_IN_NETWORKS: [&str; 5] = ["podman", "bridge", "host", "none", "nat"]
 
 pub fn networks(ui: &mut egui::Ui, rows: &[Value], f: &str, act: &mut Option<Act>) {
     if empty(ui, rows.len()) { return; }
-    for n in shown(rows, f, |n| s(n, "name").to_string()) {
+    let hits: Vec<&Value> = shown(rows, f, |n| s(n, "name").to_string()).collect();
+    if no_match(ui, f, hits.len()) { return; }
+    for n in hits {
         let name = s(n, "name").to_string();
         let sub = format!("{}  ·  {}", s(n, "driver"), n.pointer("/subnets/0/subnet").and_then(Value::as_str).unwrap_or("no subnet"));
         row(ui, None, &name, &sub, |ui| {
@@ -321,7 +337,9 @@ pub fn networks(ui: &mut egui::Ui, rows: &[Value], f: &str, act: &mut Option<Act
 
 pub fn pods(ui: &mut egui::Ui, rows: &[Value], f: &str, act: &mut Option<Act>) {
     if empty(ui, rows.len()) { return; }
-    for p in shown(rows, f, |p| s(p, "Name").to_string()) {
+    let hits: Vec<&Value> = shown(rows, f, |p| s(p, "Name").to_string()).collect();
+    if no_match(ui, f, hits.len()) { return; }
+    for p in hits {
         let (id, st, name) = (s(p, "Id").to_string(), s(p, "Status"), s(p, "Name").to_string());
         let n = p.get("Containers").and_then(Value::as_array).map_or(0, Vec::len);
         row(ui, Some(if st == "Running" { GREEN } else if st == "Exited" { IDLE } else { AMBER }), &name, &format!("{st}  ·  {n} containers"), |ui| {
