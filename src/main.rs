@@ -267,7 +267,7 @@ impl App {
                 Tab::Pods => podman::json(&["pod", "ps", "--format", "json"]),
                 Tab::Machines => podman::json(&["machine", "list", "--format", "json"]),
                 Tab::System => (|| {
-                    let version = podman::run(&["--version"])?;
+                    let version = podman::query(&["--version"])?;
                     let info = podman::json(&["info", "--format", "json"])?;
                     let df = podman::json(&["system", "df", "--format", "json"])?;
                     Ok(serde_json::json!({ "version": version, "info": info, "df": df }))

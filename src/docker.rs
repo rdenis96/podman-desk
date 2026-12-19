@@ -1,7 +1,7 @@
 //! Docker and nerdctl backend (also Finch, Rancher Desktop, Colima, OrbStack, Lima: they all expose one of the two CLIs).
 //! Both print one JSON object per line in their own field names. This turns that into the shapes the Podman views
 //! already read, so the screens do not care which CLI is behind them.
-use crate::podman::{engine, parse_bytes, run, s};
+use crate::podman::{engine, parse_bytes, query as run, s};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 

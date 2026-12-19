@@ -208,8 +208,9 @@ pub fn detect() -> Engine {
     installed.first().copied().unwrap_or(Engine::Podman)
 }
 
-pub fn run(args: &[&str]) -> Result<String, String> {
-    let out = cmd().args(args).output().map_err(|e| format!("{} not found ({e}). Install it ({}) or set its path in Settings", engine().cli(), install_hint()))?;
+fn not_found(e: std::io::Error) -> String { format!("{} not found ({e}). Install it ({}) or set its path in Settings", engine().cli(), install_hint()) }
+
+fn text_of(out: std::process::Output) -> Result<String, String> {
     let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
     if out.status.success() {
         Ok(text)
@@ -219,10 +220,44 @@ pub fn run(args: &[&str]) -> Result<String, String> {
     }
 }
 
+pub fn run(args: &[&str]) -> Result<String, String> {
+    text_of(cmd().args(args).output().map_err(not_found)?)
+}
+
+/// `output()` that gives up after `secs`: the child is killed and None returned. The pipes are drained on threads so a full one cannot stall it.
+fn output_within(c: &mut Command, secs: u64) -> std::io::Result<Option<std::process::Output>> {
+    use std::io::Read;
+    use std::process::Stdio;
+    let mut p = c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    fn drain(r: Option<impl Read + Send + 'static>) -> std::thread::JoinHandle<Vec<u8>> {
+        std::thread::spawn(move || { let mut b = vec![]; if let Some(mut r) = r { let _ = r.read_to_end(&mut b); } b })
+    }
+    let (o, e) = (drain(p.stdout.take()), drain(p.stderr.take()));
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+    let status = loop {
+        if let Some(s) = p.try_wait()? { break s; }
+        if std::time::Instant::now() >= end { let _ = p.kill(); let _ = p.wait(); return Ok(None); }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    };
+    Ok(Some(std::process::Output { status, stdout: o.join().unwrap_or_default(), stderr: e.join().unwrap_or_default() }))
+}
+
+/// `run` for read-only queries (lists, stats, version): a stuck engine becomes an error instead of a refresh that never ends.
+/// Not for user actions: pull or machine init can legitimately take minutes.
+pub fn run_within(args: &[&str], secs: u64) -> Result<String, String> {
+    match output_within(cmd().args(args), secs).map_err(not_found)? {
+        Some(out) => text_of(out),
+        None => Err(format!("{} did not answer within {secs} s", engine().cli())),
+    }
+}
+
+/// How long a list or stats query may take.
+pub fn query(args: &[&str]) -> Result<String, String> { run_within(args, 30) }
+
 /// Podman's own `--format json` for Podman; Docker and nerdctl are asked in their format and translated to the same shapes.
 pub fn json(args: &[&str]) -> Result<Value, String> {
     if engine() != Engine::Podman { return crate::docker::query(args); }
-    let s = run(args)?;
+    let s = query(args)?;
     if s.is_empty() {
         return Ok(Value::Array(vec![]));
     }
@@ -429,7 +464,7 @@ pub fn check_update() -> Result<Update, String> {
     #[cfg(windows)]
     if is_wsl() { return wsl_pkg("check", |_| {}).and_then(|l| pkg_update(&l).ok_or_else(|| "unexpected package manager output".into())); }
     let e = engine();
-    let current = run(&["--version"])?;
+    let current = query(&["--version"])?;
     let mut c = Command::new(if cfg!(windows) { "curl.exe" } else { "curl" });
     #[cfg(windows)]
     {
@@ -597,6 +632,16 @@ mod tests {
         assert_eq!(first_name(&v), "db");
         assert_eq!(ports(&v), "5432:5432");
         assert_eq!(first_name(&serde_json::json!({"Names":null})), "<none>");
+    }
+
+    #[test]
+    fn a_hung_command_is_killed_at_the_deadline() {
+        let mut c = if cfg!(windows) { let mut c = Command::new("ping"); c.args(["-n", "6", "127.0.0.1"]); c } else { let mut c = Command::new("sleep"); c.arg("5"); c };
+        let t = std::time::Instant::now();
+        assert!(output_within(&mut c, 1).unwrap().is_none());
+        assert!(t.elapsed().as_secs() < 3);
+        let mut c = if cfg!(windows) { let mut c = Command::new("cmd"); c.args(["/c", "echo", "hi"]); c } else { let mut c = Command::new("echo"); c.arg("hi"); c };
+        assert_eq!(String::from_utf8_lossy(&output_within(&mut c, 10).unwrap().unwrap().stdout).trim(), "hi");
     }
 
     #[test]
