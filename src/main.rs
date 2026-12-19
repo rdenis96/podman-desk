@@ -526,7 +526,7 @@ impl App {
                 }
                 if action(ui, "Test", "Run podman --version", Tone::Neutral) { test = true; }
             });
-            ui.label(RichText::new("Leave empty to use podman from your PATH, or give the full path to podman.exe.").weak().small());
+            ui.label(RichText::new("Tender only needs the Podman CLI (podman.exe); the Podman Desktop app is not required. Leave empty to use podman from your PATH, or give the full path to podman.exe.").weak().small());
         });
 
         section(ui, "About", |ui| {

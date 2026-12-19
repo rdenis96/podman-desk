@@ -26,7 +26,7 @@ fn cmd() -> Command {
 }
 
 pub fn run(args: &[&str]) -> Result<String, String> {
-    let out = cmd().args(args).output().map_err(|e| format!("podman not found: {e}"))?;
+    let out = cmd().args(args).output().map_err(|e| format!("podman not found ({e}). Install the Podman CLI (winget install Podman.CLI) or set its path in Settings"))?;
     let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
     if out.status.success() {
         Ok(text)

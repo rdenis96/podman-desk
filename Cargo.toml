@@ -2,7 +2,7 @@
 name = "tender"
 version = "0.1.1"
 edition = "2024"
-description = "A small native Windows front end for the podman command line"
+description = "A small native Windows front end for the Podman CLI (the Podman Desktop app is not needed)"
 license = "MIT"
 
 [dependencies]

@@ -1,6 +1,6 @@
 # Tender
 
-A small, fast, native Windows front end for the `podman` command line. No terminal needed.
+A small, fast, native Windows front end for the **Podman CLI**. No terminal needed, and no Podman Desktop app either: the CLI alone is enough.
 Built with Rust and egui: a single ~5 MB exe, about 75 MB of memory at idle, and it only polls while the window is focused.
 
 ## Features
@@ -16,7 +16,9 @@ Built with Rust and egui: a single ~5 MB exe, about 75 MB of memory at idle, and
 ## Requirements
 
 - Windows 10/11
-- [Podman](https://podman.io) installed and on your PATH (or set the path in Settings)
+- The **Podman CLI** (`podman.exe`) on your PATH, or its path set in Settings. For example: `winget install Podman.CLI`.
+  The official Podman Desktop app is **not** needed. Tender just runs `podman` commands for you.
+- A Podman machine (on Windows containers run inside a small VM). Create one from the Machines tab, or run `podman machine init` once.
 
 ## Install
 
