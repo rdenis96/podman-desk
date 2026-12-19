@@ -1,7 +1,7 @@
 # Tender
 
-A small, fast, native Windows front end for the **Podman CLI**. No terminal needed, and no Podman Desktop app either: the CLI alone is enough.
-Built with Rust and egui: a single ~5 MB exe, about 75 MB of memory at idle, and it only polls while the window is focused.
+A small, fast, native desktop front end for the **Podman CLI**, for Windows and macOS. No terminal needed, and no Podman Desktop app either: the CLI alone is enough.
+Built with Rust and egui: a single small executable (about 5 MB), roughly 75 MB of memory at idle on Windows, and it only polls while the window is focused.
 
 ## Features
 
@@ -15,34 +15,51 @@ Built with Rust and egui: a single ~5 MB exe, about 75 MB of memory at idle, and
 
 ## Requirements
 
-- Windows 10/11
-- The **Podman CLI** (`podman.exe`) on your PATH, or its path set in Settings. For example: `winget install Podman.CLI`.
-  The official Podman Desktop app is **not** needed. Tender just runs `podman` commands for you.
-- A Podman machine (on Windows containers run inside a small VM). Create one from the Machines tab, or run `podman machine init` once.
+- Windows 10/11, or macOS 11 or newer (Apple Silicon and Intel)
+- The **Podman CLI** installed. Tender finds it on your PATH (and, on macOS, in the Homebrew and official installer folders), or you can set its path in Settings.
+  - Windows: `winget install Podman.CLI`
+  - macOS: `brew install podman`
+- The official Podman Desktop app is **not** needed. Tender just runs `podman` commands for you.
+- A Podman machine (containers run inside a small VM on both systems). Create one from the Machines tab, or run `podman machine init` once.
 
 ## Install
 
-1. Download `tender-windows.zip` from the Releases page and unzip it somewhere permanent.
-2. Run `install.ps1` (right-click, Run with PowerShell) to add Start menu and Desktop shortcuts.
-   Or just run `tender.exe`.
+### Windows
+
+1. Download `tender-windows.zip` from the [Releases page](../../releases) and unzip it somewhere permanent.
+2. Run `install.ps1` (right-click, Run with PowerShell) to add Start menu and Desktop shortcuts. Or just run `tender.exe`.
+
+### macOS
+
+1. Download `tender-macos.zip` from the [Releases page](../../releases), unzip it, and drag **Tender.app** to Applications.
+2. The app is not signed with an Apple developer ID, so the first launch is blocked by Gatekeeper. Either right-click Tender.app and choose **Open**, or run once:
+
+   ```sh
+   xattr -dr com.apple.quarantine /Applications/Tender.app
+   ```
 
 ## Build from source
 
-```powershell
-winget install Rustlang.Rustup Microsoft.VisualStudio.2022.BuildTools
+You need [Rust](https://rustup.rs). On Windows also the Visual Studio Build Tools (C++ workload); on macOS the Xcode command line tools.
+
+```sh
 cargo test
-cargo build --release   # target\release\tender.exe
+cargo build --release   # target/release/tender  (tender.exe on Windows)
 ```
 
-Settings are stored in `%APPDATA%\Tender\settings.json`.
+Settings are stored in `%APPDATA%\Tender\settings.json` on Windows and `~/Library/Application Support/Tender/settings.json` on macOS.
 
-## Releasing
+## Contributing
 
-Push a tag and CI builds the zip and attaches it to a GitHub release:
+`main` is protected: nobody pushes to it directly. Please [open an issue](../../issues) for bugs and ideas, or fork the repo and send a pull request. The build (tests on Windows and macOS) must pass.
 
-```powershell
-git tag v0.1.0
-git push origin v0.1.0
+## Releasing (maintainer)
+
+Bump `version` in `Cargo.toml`, merge that through a pull request, then push a tag. CI builds both zips and attaches them to a new GitHub release:
+
+```sh
+git tag vX.Y.Z
+git push origin vX.Y.Z
 ```
 
 ## License

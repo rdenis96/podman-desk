@@ -23,7 +23,7 @@ fn accent(dark: bool) -> Color32 {
 #[derive(PartialEq, Eq, Hash, Clone, Copy)]
 enum Tab { Containers, Images, Volumes, Networks, Pods, Machines, System, Settings }
 
-/// Saved to %APPDATA%\Tender\settings.json on every change.
+/// Saved on every change to %APPDATA%\Tender\settings.json (Windows) or ~/Library/Application Support/Tender/settings.json (macOS).
 #[derive(Clone)]
 struct Settings {
     check_updates: bool, dark: bool, refresh: u64, zoom: f32, podman: String }
@@ -34,11 +34,19 @@ impl Default for Settings {
 
 impl Settings {
     fn path() -> Option<std::path::PathBuf> {
-        std::env::var_os("APPDATA").map(|a| std::path::PathBuf::from(a).join("Tender").join("settings.json"))
+        let base = if cfg!(windows) {
+            std::env::var_os("APPDATA").map(std::path::PathBuf::from)
+        } else if cfg!(target_os = "macos") {
+            std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join("Library").join("Application Support"))
+        } else {
+            std::env::var_os("XDG_CONFIG_HOME").map(std::path::PathBuf::from).or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".config")))
+        };
+        base.map(|b| b.join("Tender").join("settings.json"))
     }
 
     /// Settings from before the app was renamed (it was called Podman Desk).
     fn old_path() -> Option<std::path::PathBuf> {
+        if !cfg!(windows) { return None; }
         std::env::var_os("APPDATA").map(|a| std::path::PathBuf::from(a).join("PodmanDesk").join("settings.json"))
     }
 
@@ -412,7 +420,7 @@ impl eframe::App for App {
                         ui.label(RichText::new(format!("Podman {} is available (you have {}).", u.latest, u.current)).color(AMBER));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if action(ui, "Later", "Hide until next launch", Tone::Neutral) { dismiss = true; }
-                            if action(ui, "Update", "Runs winget upgrade in a console window", Tone::Primary) { podman::upgrade_cli(); }
+                            if action(ui, "Update", if cfg!(windows) { "Runs winget upgrade in a console window" } else { "Runs brew upgrade podman in Terminal" }, Tone::Primary) { podman::upgrade_cli(); }
                             if action(ui, "What's new", "Open the release page", Tone::Neutral) { podman::open_url(&u.url); }
                         });
                     });
@@ -526,7 +534,8 @@ impl App {
                 }
                 if action(ui, "Test", "Run podman --version", Tone::Neutral) { test = true; }
             });
-            ui.label(RichText::new("Tender only needs the Podman CLI (podman.exe); the Podman Desktop app is not required. Leave empty to use podman from your PATH, or give the full path to podman.exe.").weak().small());
+            let exe = if cfg!(windows) { "podman.exe" } else { "podman" };
+            ui.label(RichText::new(format!("Tender only needs the Podman CLI ({exe}); the Podman Desktop app is not required. Leave empty to find podman automatically, or give the full path to {exe}.")).weak().small());
         });
 
         section(ui, "About", |ui| {
@@ -645,7 +654,8 @@ impl App {
                 });
                 ui.checkbox(&mut m.rootful, "Rootful (can use ports below 1024)");
                 ui.checkbox(&mut m.start, "Start it after creating");
-                ui.label(RichText::new("Creating downloads the machine image the first time and can take minutes.\nOn WSL only one machine runs at a time, so starting this one stops the others.").weak().small());
+                let note = if cfg!(windows) { "Creating downloads the machine image the first time and can take minutes.\nOn WSL only one machine runs at a time, so starting this one stops the others." } else { "Creating downloads the machine image the first time and can take minutes." };
+                ui.label(RichText::new(note).weak().small());
                 if !err.is_empty() { ui.label(RichText::new(err.as_str()).color(RED)); }
                 go = action(ui, "Create", "Create the machine", Tone::Primary);
             });

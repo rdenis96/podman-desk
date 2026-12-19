@@ -10,9 +10,22 @@ pub fn set_binary(path: &str) {
     *BIN.write().unwrap() = path.to_string();
 }
 
+/// Where Homebrew and the official installer put podman. A Mac app started from Finder gets a bare PATH
+/// (/usr/bin:/bin...) that has none of these, so they are searched explicitly.
+#[cfg(any(test, target_os = "macos"))]
+const MAC_DIRS: [&str; 3] = ["/opt/homebrew/bin", "/usr/local/bin", "/opt/podman/bin"];
+
 fn bin() -> String {
     let b = BIN.read().unwrap();
-    if b.is_empty() { "podman".into() } else { b.clone() }
+    if !b.is_empty() { return b.clone(); }
+    #[cfg(target_os = "macos")]
+    if let Some(p) = MAC_DIRS.iter().map(|d| format!("{d}/podman")).find(|p| std::path::Path::new(p).exists()) { return p; }
+    "podman".into()
+}
+
+/// Command for installing podman, shown when it cannot be found.
+pub fn install_hint() -> &'static str {
+    if cfg!(windows) { "winget install Podman.CLI" } else { "brew install podman" }
 }
 
 fn cmd() -> Command {
@@ -22,11 +35,17 @@ fn cmd() -> Command {
         use std::os::windows::process::CommandExt;
         c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
+    #[cfg(target_os = "macos")]
+    {
+        // podman starts helpers (vfkit, gvproxy) that live next to it, so give it the same PATH a terminal has.
+        let path = std::env::var("PATH").unwrap_or_default();
+        c.env("PATH", format!("{}:{path}", MAC_DIRS.join(":")));
+    }
     c
 }
 
 pub fn run(args: &[&str]) -> Result<String, String> {
-    let out = cmd().args(args).output().map_err(|e| format!("podman not found ({e}). Install the Podman CLI (winget install Podman.CLI) or set its path in Settings"))?;
+    let out = cmd().args(args).output().map_err(|e| format!("podman not found ({e}). Install the Podman CLI ({}) or set its path in Settings", install_hint()))?;
     let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
     if out.status.success() {
         Ok(text)
@@ -63,14 +82,42 @@ pub fn logs(id: &str) -> Result<String, String> {
 /// A quick probe first, so a container without a shell or not running gives a readable error instead of a window that flashes shut.
 pub fn open_shell(id: &str) -> Result<(), String> {
     run(&["exec", id, "sh", "-c", "true"]).map_err(|e| format!("Cannot open a shell: {e}"))?;
-    let mut c = Command::new(bin());
-    c.args(["exec", "-it", id, "sh", "-c", "command -v bash >/dev/null 2>&1 && exec bash || exec sh"]);
+    #[cfg(target_os = "macos")]
+    { mac_terminal(&shell_line(&bin(), id)) }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
+        let mut c = Command::new(bin());
+        c.args(["exec", "-it", id, "sh", "-c", SHELL_PICK]);
         c.creation_flags(0x0000_0010); // CREATE_NEW_CONSOLE; no cmd.exe, so paths with spaces are fine
+        c.spawn().map(|_| ()).map_err(|e| format!("Cannot start podman: {e}"))
     }
-    c.spawn().map(|_| ()).map_err(|e| format!("Cannot start podman: {e}"))
+    #[cfg(not(any(windows, target_os = "macos")))]
+    { Err("Opening a shell is supported on Windows and macOS only".into()) }
+}
+
+const SHELL_PICK: &str = "command -v bash >/dev/null 2>&1 && exec bash || exec sh";
+
+/// 'text' for a POSIX shell, with embedded quotes handled.
+#[cfg(any(test, target_os = "macos"))]
+fn sh_quote(s: &str) -> String { format!("'{}'", s.replace('\'', "'\\''")) }
+
+#[cfg(any(test, target_os = "macos"))]
+fn shell_line(bin: &str, id: &str) -> String {
+    format!("{} exec -it {} sh -c {}", sh_quote(bin), sh_quote(id), sh_quote(SHELL_PICK))
+}
+
+/// AppleScript that opens a new Terminal window running `line`.
+#[cfg(any(test, target_os = "macos"))]
+fn terminal_script(line: &str) -> String {
+    let esc = line.replace('\\', "\\\\").replace('"', "\\\"");
+    format!("tell application \"Terminal\"\nactivate\ndo script \"{esc}\"\nend tell")
+}
+
+/// Runs a shell command line in a new Terminal window so progress and errors stay visible.
+#[cfg(target_os = "macos")]
+fn mac_terminal(line: &str) -> Result<(), String> {
+    Command::new("osascript").args(["-e", &terminal_script(line)]).spawn().map(|_| ()).map_err(|e| format!("Cannot open Terminal: {e}"))
 }
 
 // ---- small JSON readers used by the UI ----
@@ -129,11 +176,11 @@ pub fn parse_version(t: &str) -> Option<(u32, u32, u32)> {
 
 pub struct Update { pub current: String, pub latest: String, pub url: String, pub newer: bool }
 
-/// Compares `podman --version` with the latest GitHub release (curl.exe ships with Windows 10+).
+/// Compares `podman --version` with the latest GitHub release (curl ships with Windows 10+ and macOS).
 /// Only the release endpoint is contacted; nothing about the machine or containers is sent.
 pub fn check_update() -> Result<Update, String> {
     let current = run(&["--version"])?;
-    let mut c = Command::new("curl.exe");
+    let mut c = Command::new(if cfg!(windows) { "curl.exe" } else { "curl" });
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -154,18 +201,30 @@ pub fn check_update() -> Result<Update, String> {
     })
 }
 
-/// Opens an https GitHub link in the default browser. Anything else is refused: the URL goes through cmd.
+/// Opens an https GitHub link in the default browser. Anything else is refused (on Windows the URL goes through cmd).
 pub fn open_url(url: &str) {
     let ok = url.starts_with("https://github.com/") && !url.contains(|c: char| c.is_whitespace() || "&|^<>\"%".contains(c));
-    if ok {
-        let _ = Command::new("cmd").args(["/c", "start", "", url]).spawn();
-    }
+    if !ok { return; }
+    #[cfg(windows)]
+    let _ = Command::new("cmd").args(["/c", "start", "", url]).spawn();
+    #[cfg(target_os = "macos")]
+    let _ = Command::new("open").arg(url).spawn();
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let _ = Command::new("xdg-open").arg(url).spawn();
 }
 
-/// Runs `winget upgrade` for the Podman CLI in a visible console so progress and errors are seen.
+/// Upgrades the Podman CLI (winget on Windows, Homebrew on macOS) in a visible console so progress and errors are seen.
 pub fn upgrade_cli() {
-    let msg = "winget upgrade --id Podman.CLI --exact || echo Podman was not installed with winget. Update it the way you installed it: https://github.com/containers/podman/releases";
-    let _ = Command::new("cmd").args(["/c", "start", "Update Podman", "cmd", "/k", msg]).spawn();
+    #[cfg(windows)]
+    {
+        let msg = "winget upgrade --id Podman.CLI --exact || echo Podman was not installed with winget. Update it the way you installed it: https://github.com/containers/podman/releases";
+        let _ = Command::new("cmd").args(["/c", "start", "Update Podman", "cmd", "/k", msg]).spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let line = format!("export PATH={}:$PATH; brew upgrade podman || echo 'Podman was not installed with Homebrew. Update it the way you installed it: https://github.com/containers/podman/releases'", MAC_DIRS.join(":"));
+        let _ = mac_terminal(&line);
+    }
 }
 
 /// One row of `podman stats`; the CLI prints every number as text with units.
@@ -279,6 +338,18 @@ mod tests {
         assert!(machine_init_args(&m("--now")).is_err());
         assert!(machine_init_args(&NewMachine { mem_mb: 100, ..m("x") }).is_err());
         assert!(machine_init_args(&NewMachine { start: true, rootful: false, ..m("x") }).unwrap().ends_with(&["--now".into(), "x".into()]));
+    }
+
+    #[test]
+    fn mac_terminal_command_is_quoted() {
+        assert_eq!(sh_quote("it's"), "'it'\\''s'");
+        let l = shell_line("/opt/homebrew/bin/podman", "abc123");
+        assert!(l.starts_with("'/opt/homebrew/bin/podman' exec -it 'abc123' sh -c 'command -v bash"));
+        // A hostile name must stay one quoted word, and AppleScript quotes/backslashes must be escaped.
+        let evil = shell_line("p", "x'; rm -rf ~; '");
+        assert!(evil.contains("'x'\\''; rm -rf ~; '\\'''"));
+        assert_eq!(terminal_script("echo \"a\\b\""), "tell application \"Terminal\"\nactivate\ndo script \"echo \\\"a\\\\b\\\"\"\nend tell");
+        assert!(MAC_DIRS.contains(&"/opt/homebrew/bin"));
     }
 
     #[test]
