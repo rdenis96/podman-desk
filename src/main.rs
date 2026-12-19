@@ -110,11 +110,11 @@ enum Act {
 #[derive(Clone, Copy, PartialEq)]
 enum Ask { Pull, Volume, Network }
 
-struct Viewer { title: String, text: String, logs_of: Option<String>, follow: bool, find: String, last: Instant }
+struct Viewer { title: String, text: String, logs_of: Option<String>, follow: bool, find: String, last: Instant, loading: bool }
 
 impl Viewer {
     fn new(title: String, text: String, logs_of: Option<String>) -> Self {
-        Self { title, text, logs_of, follow: false, find: String::new(), last: Instant::now() }
+        Self { title, text, logs_of, follow: false, find: String::new(), last: Instant::now(), loading: false }
     }
 }
 
@@ -313,8 +313,8 @@ impl App {
     fn view(&mut self, ctx: &egui::Context, title: String, logs_of: Option<String>, args: Vec<String>) {
         // Reloading the same window keeps its text, follow and search so refreshes do not flicker.
         self.viewer = Some(match self.viewer.take().filter(|v| v.title == title) {
-            Some(v) => Viewer { logs_of, last: Instant::now(), ..v },
-            None => Viewer::new(title.clone(), "Loading…".into(), logs_of),
+            Some(v) => Viewer { logs_of, last: Instant::now(), loading: true, ..v },
+            None => Viewer { loading: true, ..Viewer::new(title.clone(), "Loading…".into(), logs_of) },
         });
         let (tx, ctx) = (self.tx.clone(), ctx.clone());
         std::thread::spawn(move || {
@@ -378,6 +378,7 @@ impl App {
                 Msg::Text(title, r) => {
                     if let Some(v) = self.viewer.as_mut().filter(|v| v.title == title) {
                         v.text = r.unwrap_or_else(|e| e);
+                        (v.loading, v.last) = (false, Instant::now()); // the 2 s of Follow count from the answer, so slow reloads never overlap
                         if v.text.trim().is_empty() { v.text = "(no output)".into(); }
                     }
                 }
@@ -856,7 +857,7 @@ impl App {
                 });
                 if v.follow && v.logs_of.is_some() && v.last.elapsed() >= Duration::from_secs(2) { reload = true; }
             });
-            if reload && let Some(id) = v.logs_of.clone() { view = Some((v.title.clone(), Some(id.clone()), vec!["logs".into(), id])); }
+            if reload && !v.loading && let Some(id) = v.logs_of.clone() { view = Some((v.title.clone(), Some(id.clone()), vec!["logs".into(), id])); }
             if !open { self.viewer = None; }
         }
 
