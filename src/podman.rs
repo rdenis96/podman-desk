@@ -44,19 +44,33 @@ pub fn json(args: &[&str]) -> Result<Value, String> {
     serde_json::from_str(&s).map_err(|e| format!("bad JSON from podman: {e}"))
 }
 
-/// Container logs; stderr is appended after stdout (shortcut: ordering between the two is lost).
+/// Interleaves the two streams by their `-t` timestamps (same offset on every line, so text order works).
+pub fn merge_logs(out: &str, err: &str) -> String {
+    let ts = |l: &&str| l.split(' ').next().unwrap_or("").to_string();
+    let mut lines: Vec<&str> = out.lines().chain(err.lines()).collect();
+    lines.sort_by_key(ts); // stable: equal stamps keep stdout before stderr
+    lines.join("\n")
+}
+
+/// Container logs, last 500 lines, stdout and stderr in the order they were written.
 pub fn logs(id: &str) -> Result<String, String> {
     let out = cmd().args(["logs", "--tail", "500", "-t", id]).output().map_err(|e| e.to_string())?;
-    let mut t = String::from_utf8_lossy(&out.stdout).into_owned();
-    t.push_str(&String::from_utf8_lossy(&out.stderr));
+    let t = merge_logs(&String::from_utf8_lossy(&out.stdout), &String::from_utf8_lossy(&out.stderr));
     if out.status.success() { Ok(t) } else { Err(t) }
 }
 
-/// Opens an interactive shell in a container in a separate console window.
-pub fn open_shell(id: &str) {
-    let _ = Command::new("cmd")
-        .args(["/c", "start", "podman exec", "cmd", "/k", &bin(), "exec", "-it", id, "sh"])
-        .spawn();
+/// Opens an interactive shell (bash if the image has it, else sh) in a new console window.
+/// A quick probe first, so a container without a shell or not running gives a readable error instead of a window that flashes shut.
+pub fn open_shell(id: &str) -> Result<(), String> {
+    run(&["exec", id, "sh", "-c", "true"]).map_err(|e| format!("Cannot open a shell: {e}"))?;
+    let mut c = Command::new(bin());
+    c.args(["exec", "-it", id, "sh", "-c", "command -v bash >/dev/null 2>&1 && exec bash || exec sh"]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        c.creation_flags(0x0000_0010); // CREATE_NEW_CONSOLE; no cmd.exe, so paths with spaces are fine
+    }
+    c.spawn().map(|_| ()).map_err(|e| format!("Cannot start podman: {e}"))
 }
 
 // ---- small JSON readers used by the UI ----
@@ -132,7 +146,8 @@ pub fn open_url(url: &str) {
 
 /// Runs `winget upgrade` for the Podman CLI in a visible console so progress and errors are seen.
 pub fn upgrade_cli() {
-    let _ = Command::new("cmd").args(["/c", "start", "Update Podman", "cmd", "/k", "winget", "upgrade", "--id", "Podman.CLI"]).spawn();
+    let msg = "winget upgrade --id Podman.CLI --exact || echo Podman was not installed with winget. Update it the way you installed it: https://github.com/containers/podman/releases";
+    let _ = Command::new("cmd").args(["/c", "start", "Update Podman", "cmd", "/k", msg]).spawn();
 }
 
 /// One row of `podman stats`; the CLI prints every number as text with units.
@@ -235,6 +250,14 @@ mod tests {
         assert_eq!(first_name(&v), "db");
         assert_eq!(ports(&v), "5432:5432");
         assert_eq!(first_name(&serde_json::json!({"Names":null})), "<none>");
+    }
+
+    #[test]
+    fn logs_interleave_by_time() {
+        let o = "2026-12-19T10:00:01Z first\n2026-12-19T10:00:03Z third";
+        let e = "2026-12-19T10:00:02Z second-err";
+        assert_eq!(merge_logs(o, e), "2026-12-19T10:00:01Z first\n2026-12-19T10:00:02Z second-err\n2026-12-19T10:00:03Z third");
+        assert_eq!(merge_logs("", ""), "");
     }
 
     #[test]

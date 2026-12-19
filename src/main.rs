@@ -25,10 +25,11 @@ enum Tab { Containers, Images, Volumes, Networks, Pods, Machines, System, Settin
 
 /// Saved to %APPDATA%\PodmanDesk\settings.json on every change.
 #[derive(Clone)]
-struct Settings { dark: bool, refresh: u64, zoom: f32, podman: String }
+struct Settings {
+    check_updates: bool, dark: bool, refresh: u64, zoom: f32, podman: String }
 
 impl Default for Settings {
-    fn default() -> Self { Self { dark: true, refresh: 3, zoom: 1.0, podman: String::new() } }
+    fn default() -> Self { Self { check_updates: true, dark: true, refresh: 3, zoom: 1.0, podman: String::new() } }
 }
 
 impl Settings {
@@ -43,6 +44,7 @@ impl Settings {
             .and_then(|t| serde_json::from_str(&t).ok())
             .unwrap_or(Value::Null);
         Self {
+            check_updates: v["check_updates"].as_bool().unwrap_or(d.check_updates),
             dark: v["dark"].as_bool().unwrap_or(d.dark),
             refresh: v["refresh"].as_u64().unwrap_or(d.refresh),
             zoom: v["zoom"].as_f64().map_or(d.zoom, |z| (z as f32).clamp(0.7, 2.0)),
@@ -53,7 +55,7 @@ impl Settings {
     fn save(&self) {
         if let Some(p) = Self::path() {
             let _ = std::fs::create_dir_all(p.parent().unwrap());
-            let _ = std::fs::write(p, serde_json::json!({ "dark": self.dark, "refresh": self.refresh, "zoom": self.zoom, "podman": self.podman }).to_string());
+            let _ = std::fs::write(p, serde_json::json!({ "dark": self.dark, "refresh": self.refresh, "zoom": self.zoom, "podman": self.podman, "check_updates": self.check_updates }).to_string());
         }
     }
 }
@@ -89,7 +91,13 @@ enum Act {
 #[derive(Clone, Copy, PartialEq)]
 enum Ask { Pull, Volume, Network }
 
-struct Viewer { title: String, text: String, logs_of: Option<String> }
+struct Viewer { title: String, text: String, logs_of: Option<String>, follow: bool, find: String, last: Instant }
+
+impl Viewer {
+    fn new(title: String, text: String, logs_of: Option<String>) -> Self {
+        Self { title, text, logs_of, follow: false, find: String::new(), last: Instant::now() }
+    }
+}
 
 #[derive(Default)]
 struct RunForm { image: String, name: String, ports: String, env: String, volume: String }
@@ -104,6 +112,7 @@ struct App {
     force: bool,
     fetching: bool,
     stats_fetching: bool,
+    last_stats: Instant,
     update: Option<podman::Update>,
     stats: Stats,
     hist: VecDeque<(f64, u64)>,
@@ -171,15 +180,17 @@ impl App {
         cc.egui_ctx.set_zoom_factor(cfg.zoom);
         let (tx, rx) = channel();
         // Once per launch, off the UI thread; failures (offline, rate limit) are silent.
-        let (utx, uctx) = (tx.clone(), cc.egui_ctx.clone());
-        std::thread::spawn(move || {
-            let _ = utx.send(Msg::Update(podman::check_update()));
-            uctx.request_repaint();
-        });
+        if cfg.check_updates {
+            let (utx, uctx) = (tx.clone(), cc.egui_ctx.clone());
+            std::thread::spawn(move || {
+                let _ = utx.send(Msg::Update(podman::check_update()));
+                uctx.request_repaint();
+            });
+        }
         Self {
             update: None,
             tab: Tab::Containers, data: HashMap::new(), filter: String::new(), tx, rx,
-            last_fetch: Instant::now(), force: true, fetching: false, stats_fetching: false, stats: Stats::new(), hist: VecDeque::new(), busy: 0, status: None,
+            last_fetch: Instant::now(), force: true, fetching: false, stats_fetching: false, last_stats: Instant::now(), stats: Stats::new(), hist: VecDeque::new(), busy: 0, status: None,
             offline: None, viewer: None, confirm: None, run: None, ask: None,
             podman_edit: cfg.podman.clone(), cfg,
         }
@@ -212,6 +223,7 @@ impl App {
 
     fn fetch_stats(&mut self, ctx: &egui::Context) {
         self.stats_fetching = true;
+        self.last_stats = Instant::now();
         let (tx, ctx) = (self.tx.clone(), ctx.clone());
         std::thread::spawn(move || {
             let r = podman::json(&["stats", "--no-stream", "--format", "json"]).map(|v| podman::parse_stats(&v));
@@ -232,7 +244,11 @@ impl App {
     }
 
     fn view(&mut self, ctx: &egui::Context, title: String, logs_of: Option<String>, args: Vec<String>) {
-        self.viewer = Some(Viewer { title: title.clone(), text: "Loading…".into(), logs_of });
+        // Reloading the same window keeps its text, follow and search so refreshes do not flicker.
+        self.viewer = Some(match self.viewer.take().filter(|v| v.title == title) {
+            Some(v) => Viewer { logs_of, last: Instant::now(), ..v },
+            None => Viewer::new(title.clone(), "Loading…".into(), logs_of),
+        });
         let (tx, ctx) = (self.tx.clone(), ctx.clone());
         std::thread::spawn(move || {
             let a: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -287,7 +303,14 @@ impl App {
             Act::Confirm(m, a) => self.confirm = Some((m, a)),
             Act::Logs(id) => self.view(ctx, format!("Logs · {}", &id[..12.min(id.len())]), Some(id.clone()), vec!["logs".into(), id]),
             Act::Inspect(t, a) => self.view(ctx, format!("Inspect · {t}"), None, a),
-            Act::Shell(id) => podman::open_shell(&id),
+            Act::Shell(id) => {
+                self.busy += 1;
+                let (tx, ctx) = (self.tx.clone(), ctx.clone());
+                std::thread::spawn(move || {
+                    let _ = tx.send(Msg::Done(podman::open_shell(&id).map(|_| format!("Opened a shell in {}", &id[..12.min(id.len())]))));
+                    ctx.request_repaint();
+                });
+            }
             Act::Run(image) => self.run = Some(RunForm { image, ..Default::default() }),
         }
     }
@@ -303,7 +326,9 @@ impl eframe::App for App {
         if self.tab != Tab::Settings && !self.fetching && (self.force || due || !self.data.contains_key(&self.tab)) {
             self.force = false;
             self.fetch(&ctx);
-            if !self.stats_fetching { self.fetch_stats(&ctx); }
+            // The footer totals live on every tab, but only Containers and System need them fresh.
+            let hot = matches!(self.tab, Tab::Containers | Tab::System);
+            if !self.stats_fetching && (hot || self.last_stats.elapsed() >= Duration::from_secs(15)) { self.fetch_stats(&ctx); }
         }
         ctx.request_repaint_after(Duration::from_secs(1));
 
@@ -341,28 +366,37 @@ impl eframe::App for App {
                 });
             });
 
+        let mut details: Option<String> = None;
         egui::Panel::bottom("status").show(ui, |ui| {
             ui.horizontal(|ui| {
-                if self.busy > 0 { ui.spinner(); ui.label("Working…"); }
-                match &self.status {
-                    Some((ok, m)) => { ui.add(egui::Label::new(RichText::new(m.lines().next().unwrap_or("")).color(if *ok { GREEN } else { RED })).truncate()); }
-                    None => { ui.label(RichText::new("Ready").weak()); }
-                }
                 let t = totals(self.stats.values());
+                // Totals are laid out first, from the right; the status then gets only the space left over.
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if t.n == 0 { ui.label(RichText::new("No containers running").weak()); return; }
-                    let cell = |ui: &mut egui::Ui, k: &str, v: String| { ui.label(RichText::new(v).size(12.5)); ui.label(RichText::new(k).weak().size(12.0)); ui.add_space(8.0); };
-                    // Right-to-left: last item added is leftmost.
-                    cell(ui, "disk r/w", format!("{} / {}", human_size(t.block.0), human_size(t.block.1)));
-                    cell(ui, "net in/out", format!("{} / {}", human_size(t.net.0), human_size(t.net.1)));
-                    cell(ui, "procs", t.pids.to_string());
-                    cell(ui, "mem", format!("{} / {}", human_size(t.mem), human_size(t.mem_limit)));
-                    cell(ui, "cpu", format!("{:.1}%", t.cpu));
-                    cell(ui, "running", t.n.to_string());
+                    if t.n == 0 {
+                        ui.label(RichText::new("No containers running").weak());
+                    } else {
+                        let cell = |ui: &mut egui::Ui, k: &str, v: String| { ui.label(RichText::new(v).size(12.5)); ui.label(RichText::new(k).weak().size(12.0)); ui.add_space(8.0); };
+                        // Right-to-left: last item added is leftmost.
+                        cell(ui, "disk r/w", format!("{} / {}", human_size(t.block.0), human_size(t.block.1)));
+                        cell(ui, "net in/out", format!("{} / {}", human_size(t.net.0), human_size(t.net.1)));
+                        cell(ui, "procs", t.pids.to_string());
+                        cell(ui, "mem", format!("{} / {}", human_size(t.mem), human_size(t.mem_limit)));
+                        cell(ui, "cpu", format!("{:.1}%", t.cpu));
+                        cell(ui, "running", t.n.to_string());
+                    }
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        if self.busy > 0 { ui.spinner(); ui.label("Working…"); }
+                        match &self.status {
+                            Some((ok, m)) => {
+                                if !*ok && action(ui, "Details", "Show the full error", Tone::Neutral) { details = Some(m.clone()); }
+                                ui.add(egui::Label::new(RichText::new(m.lines().next().unwrap_or("")).color(if *ok { GREEN } else { RED })).truncate());
+                            }
+                            None => { ui.label(RichText::new("Ready").weak()); }
+                        }
+                    });
                 });
             });
         });
-
         let mut dismiss = false;
         egui::CentralPanel::default().show(ui, |ui| {
             if let Some(u) = &self.update {
@@ -423,6 +457,7 @@ impl eframe::App for App {
         });
 
         if dismiss { self.update = None; }
+        if let Some(t) = details { self.viewer = Some(Viewer::new("Error details".into(), t, None)); }
         self.dialogs(&ctx);
         if let Some(a) = act { self.apply(&ctx, a); }
         if let Some(t) = switch { self.tab = t; self.filter.clear(); self.force = true; self.fetching = false; }
@@ -461,6 +496,11 @@ impl App {
                 }
             });
             ui.label(RichText::new("Only the open tab refreshes, and only while this window is focused. With Off, use the Refresh button.").weak().small());
+            if ui.checkbox(&mut self.cfg.check_updates, "Check for a new Podman version when the app starts").changed() {
+                changed = true;
+                if !self.cfg.check_updates { self.update = None; }
+            }
+            ui.label(RichText::new("Contacts github.com once per launch; nothing about your machine or containers is sent.").weak().small());
         });
 
         section(ui, "Podman", |ui| {
@@ -580,12 +620,21 @@ impl App {
             let mut reload = false;
             egui::Window::new(v.title.clone()).open(&mut open).default_size([760.0, 460.0]).show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    if v.logs_of.is_some() && action(ui, "Refresh", "Reload the logs", Tone::Neutral) { reload = true; }
+                    if v.logs_of.is_some() {
+                        if action(ui, "Refresh", "Reload the logs", Tone::Neutral) { reload = true; }
+                        ui.checkbox(&mut v.follow, "Follow");
+                    }
                     if action(ui, "Copy", "Copy to the clipboard", Tone::Neutral) { ui.ctx().copy_text(v.text.clone()); }
+                    ui.add(egui::TextEdit::singleline(&mut v.find).hint_text("Search…").desired_width(180.0).margin(egui::Margin::symmetric(8, 5)));
                 });
+                let needle = v.find.to_lowercase();
+                let shown = if needle.is_empty() { v.text.clone() } else {
+                    v.text.lines().filter(|l| l.to_lowercase().contains(&needle)).collect::<Vec<_>>().join("\n")
+                };
                 egui::ScrollArea::both().stick_to_bottom(v.logs_of.is_some()).auto_shrink(false).show(ui, |ui| {
-                    ui.add(egui::Label::new(RichText::new(&v.text).monospace().size(12.5)).selectable(true));
+                    ui.add(egui::Label::new(RichText::new(shown).monospace().size(12.5)).selectable(true));
                 });
+                if v.follow && v.logs_of.is_some() && v.last.elapsed() >= Duration::from_secs(2) { reload = true; }
             });
             if reload { if let Some(id) = v.logs_of.clone() { view = Some((v.title.clone(), Some(id.clone()), vec!["logs".into(), id])); } }
             if !open { self.viewer = None; }
