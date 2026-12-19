@@ -1,11 +1,13 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod docker;
+mod i18n;
 mod podman;
 mod views;
 
 use eframe::egui::{self, Color32, RichText};
 use podman::{engine, human_size, s, Engine, Stat};
 use views::*;
+use crate::i18n::{t, tf};
 use serde_json::Value;
 use std::{
     collections::{HashMap, VecDeque},
@@ -32,10 +34,12 @@ struct Settings {
     engine: String,
     /// Custom executable for the active engine; empty means find it.
     path: String,
+    /// "auto" (the OS language), "en" or a code from `i18n::LANGS`.
+    lang: String,
 }
 
 impl Default for Settings {
-    fn default() -> Self { Self { check_updates: true, dark: true, refresh: 3, zoom: 1.0, engine: "auto".into(), path: String::new() } }
+    fn default() -> Self { Self { check_updates: true, dark: true, refresh: 3, zoom: 1.0, engine: "auto".into(), path: String::new(), lang: "auto".into() } }
 }
 
 impl Settings {
@@ -63,26 +67,26 @@ impl Settings {
             zoom: v["zoom"].as_f64().map_or(d.zoom, |z| (z as f32).clamp(0.7, 2.0)),
             engine: v["engine"].as_str().filter(|e| Engine::from_name(e).is_some()).unwrap_or("auto").to_string(),
             path: v["path"].as_str().unwrap_or("").to_string(),
+            lang: v["lang"].as_str().filter(|l| *l == "en" || i18n::LANGS.iter().any(|x| x.0 == *l)).unwrap_or("auto").to_string(),
         }
     }
 
     fn save(&self) {
         if let Some(p) = Self::path() {
             let _ = std::fs::create_dir_all(p.parent().unwrap());
-            let _ = std::fs::write(p, serde_json::json!({ "dark": self.dark, "refresh": self.refresh, "zoom": self.zoom, "engine": self.engine, "path": self.path, "check_updates": self.check_updates }).to_string());
+            let _ = std::fs::write(p, serde_json::json!({ "dark": self.dark, "refresh": self.refresh, "zoom": self.zoom, "engine": self.engine, "path": self.path, "check_updates": self.check_updates, "lang": self.lang }).to_string());
         }
     }
 }
 
-const TABS: [(Tab, &str, &str); 7] = [
-    (Tab::Containers, "", "Containers"),
-    (Tab::Images, "", "Images"),
-    (Tab::Volumes, "", "Volumes"),
-    (Tab::Networks, "", "Networks"),
-    (Tab::Pods, "", "Pods"),
-    (Tab::Machines, "", "Machines"),
-    (Tab::System, "", "System"),
-];
+const TABS: [Tab; 7] = [Tab::Containers, Tab::Images, Tab::Volumes, Tab::Networks, Tab::Pods, Tab::Machines, Tab::System];
+
+fn tab_name(tab: Tab) -> &'static str {
+    match tab {
+        Tab::Containers => t("Containers"), Tab::Images => t("Images"), Tab::Volumes => t("Volumes"), Tab::Networks => t("Networks"),
+        Tab::Pods => t("Pods"), Tab::Machines => t("Machines"), Tab::System => t("System"), Tab::Settings => t("Settings"),
+    }
+}
 
 enum Msg {
     Data(Tab, Result<Value, String>),
@@ -206,6 +210,7 @@ fn apply_theme(ctx: &egui::Context, dark: bool) {
 impl App {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let cfg = Settings::load();
+        i18n::set(&cfg.lang);
         apply_theme(&cc.egui_ctx, cfg.dark);
         cc.egui_ctx.set_zoom_factor(cfg.zoom);
         let (tx, rx) = channel();
@@ -296,7 +301,7 @@ impl App {
         let (tx, ctx) = (self.tx.clone(), ctx.clone());
         std::thread::spawn(move || {
             let a: Vec<&str> = args.iter().map(String::as_str).collect();
-            let _ = tx.send(Msg::Done(podman::run(&a).map(|_| format!("{} {}  (done)", engine().cli(), args.join(" ")))));
+            let _ = tx.send(Msg::Done(podman::run(&a).map(|_| tf!("{cli} {args}  (done)", cli = engine().cli(), args = args.join(" ")))));
             ctx.request_repaint();
         });
     }
@@ -314,7 +319,7 @@ impl App {
         // Reloading the same window keeps its text, follow and search so refreshes do not flicker.
         self.viewer = Some(match self.viewer.take().filter(|v| v.title == title) {
             Some(v) => Viewer { logs_of, last: Instant::now(), loading: true, ..v },
-            None => Viewer { loading: true, ..Viewer::new(title.clone(), "Loading…".into(), logs_of) },
+            None => Viewer { loading: true, ..Viewer::new(title.clone(), t("Loading…").into(), logs_of) },
         });
         let (tx, ctx) = (self.tx.clone(), ctx.clone());
         std::thread::spawn(move || {
@@ -364,7 +369,7 @@ impl App {
                 Msg::WslStopped(r) => {
                     self.busy = self.busy.saturating_sub(1);
                     match r {
-                        Ok(d) => { self.data.clear(); self.stats.clear(); self.offline = None; self.status = Some((true, format!("Stopped WSL distro {d}"), Instant::now())); self.wsl_stopped = Some(d); }
+                        Ok(d) => { self.data.clear(); self.stats.clear(); self.offline = None; self.status = Some((true, tf!("Stopped WSL distro {d}", d = d), Instant::now())); self.wsl_stopped = Some(d); }
                         Err(e) => self.status = Some((false, e, Instant::now())),
                     }
                 }
@@ -379,7 +384,7 @@ impl App {
                     if let Some(v) = self.viewer.as_mut().filter(|v| v.title == title) {
                         v.text = r.unwrap_or_else(|e| e);
                         (v.loading, v.last) = (false, Instant::now()); // the 2 s of Follow count from the answer, so slow reloads never overlap
-                        if v.text.trim().is_empty() { v.text = "(no output)".into(); }
+                        if v.text.trim().is_empty() { v.text = t("(no output)").into(); }
                     }
                 }
             }
@@ -390,19 +395,19 @@ impl App {
         match act {
             Act::Exec(a) => self.exec(ctx, a),
             Act::Confirm(m, a) => self.confirm = Some((m, a)),
-            Act::Logs(id) => self.view(ctx, format!("Logs · {}", &id[..12.min(id.len())]), Some(id.clone()), vec!["logs".into(), id]),
-            Act::Inspect(t, a) => self.view(ctx, format!("Inspect · {t}"), None, a),
+            Act::Logs(id) => self.view(ctx, tf!("Logs · {id}", id = &id[..12.min(id.len())]), Some(id.clone()), vec!["logs".into(), id]),
+            Act::Inspect(t, a) => self.view(ctx, tf!("Inspect · {name}", name = t), None, a),
             Act::Shell(id) => {
                 self.busy += 1;
                 let (tx, ctx) = (self.tx.clone(), ctx.clone());
                 std::thread::spawn(move || {
-                    let _ = tx.send(Msg::Done(podman::open_shell(&id).map(|_| format!("Opened a shell in {}", &id[..12.min(id.len())]))));
+                    let _ = tx.send(Msg::Done(podman::open_shell(&id).map(|_| tf!("Opened a shell in {id}", id = &id[..12.min(id.len())]))));
                     ctx.request_repaint();
                 });
             }
             Act::Run(image) => self.run = Some(RunForm { image, ..Default::default() }),
             // Empty args mark this confirm as "stop the distro" rather than a CLI command.
-            Act::StopWsl => self.confirm = Some(("Stop the WSL distro the engine runs in? Every container in it stops; they start again with the distro.".into(), vec![])),
+            Act::StopWsl => self.confirm = Some((t("Stop the WSL distro the engine runs in? Every container in it stops; they start again with the distro.").into(), vec![])),
         }
     }
 }
@@ -452,43 +457,44 @@ impl eframe::App for App {
             .show(ui, |ui| {
                 ui.label(RichText::new("Tender").size(20.0).strong().color(accent(dark)));
                 ui.add_space(14.0);
-                for (t, _, name) in TABS {
-                    if !is_podman && matches!(t, Tab::Pods | Tab::Machines) { continue; }
-                    let label = if t == Tab::Containers && running > 0 { format!("{name}   {running}") } else { name.to_string() };
-                    nav(ui, t, label, self.tab, &mut switch);
+                for tb in TABS {
+                    if !is_podman && matches!(tb, Tab::Pods | Tab::Machines) { continue; }
+                    let name = tab_name(tb);
+                    let label = if tb == Tab::Containers && running > 0 { format!("{name}   {running}") } else { name.to_string() };
+                    nav(ui, tb, label, self.tab, &mut switch);
                 }
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
-                    nav(ui, Tab::Settings, "Settings".into(), self.tab, &mut switch);
+                    nav(ui, Tab::Settings, tab_name(Tab::Settings).into(), self.tab, &mut switch);
                 });
             });
 
         let mut details: Option<String> = None;
         egui::Panel::bottom("status").show(ui, |ui| {
             ui.horizontal(|ui| {
-                let t = totals(self.stats.values());
+                let tot = totals(self.stats.values());
                 // Totals are laid out first, from the right; the status then gets only the space left over.
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if t.n == 0 {
-                        ui.label(RichText::new("No containers running").weak());
+                    if tot.n == 0 {
+                        ui.label(RichText::new(t("No containers running")).weak());
                     } else {
                         let cell = |ui: &mut egui::Ui, k: &str, v: String| { ui.label(RichText::new(v).size(12.5)); ui.label(RichText::new(k).weak().size(12.0)); ui.add_space(8.0); };
                         // Right-to-left: last item added is leftmost.
-                        cell(ui, "disk r/w", format!("{} / {}", human_size(t.block.0), human_size(t.block.1)));
-                        cell(ui, "net in/out", format!("{} / {}", human_size(t.net.0), human_size(t.net.1)));
-                        cell(ui, "procs", t.pids.to_string());
-                        cell(ui, "mem", format!("{} / {}", human_size(t.mem), human_size(t.mem_limit)));
-                        cell(ui, "cpu", format!("{:.1}%", t.cpu));
-                        cell(ui, "running", t.n.to_string());
+                        cell(ui, t("disk r/w"), format!("{} / {}", human_size(tot.block.0), human_size(tot.block.1)));
+                        cell(ui, t("net in/out"), format!("{} / {}", human_size(tot.net.0), human_size(tot.net.1)));
+                        cell(ui, t("procs"), tot.pids.to_string());
+                        cell(ui, t("mem"), format!("{} / {}", human_size(tot.mem), human_size(tot.mem_limit)));
+                        cell(ui, t("cpu"), format!("{:.1}%", tot.cpu));
+                        cell(ui, t("running"), tot.n.to_string());
                     }
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                        if self.busy > 0 { ui.spinner(); ui.label("Working…"); }
+                        if self.busy > 0 { ui.spinner(); ui.label(t("Working…")); }
                         match &self.status {
                             Some((ok, m, _)) => {
-                                if !*ok && action(ui, "Details", "Show the full error", Tone::Neutral) { details = Some(m.clone()); }
+                                if !*ok && action(ui, t("Details"), t("Show the full error"), Tone::Neutral) { details = Some(m.clone()); }
                                 ui.add(egui::Label::new(RichText::new(m.lines().next().unwrap_or("")).color(if *ok { GREEN } else { RED })).truncate());
                             }
-                            None if self.offline.is_some() => { ui.label(RichText::new(format!("{} not reachable", engine().label())).color(RED)); }
-                            None => { ui.label(RichText::new("Ready").weak()); }
+                            None if self.offline.is_some() => { ui.label(RichText::new(tf!("{engine} not reachable", engine = engine().label())).color(RED)); }
+                            None => { ui.label(RichText::new(t("Ready")).weak()); }
                         }
                     });
                 });
@@ -503,7 +509,7 @@ impl eframe::App for App {
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
                         ui.spinner();
-                        ui.label(RichText::new(format!("Updating {}…", engine().label())).color(AMBER).strong());
+                        ui.label(RichText::new(tf!("Updating {engine}…", engine = engine().label())).color(AMBER).strong());
                         ui.add(egui::Label::new(RichText::new(l).weak().monospace()).truncate());
                     });
                 });
@@ -512,26 +518,26 @@ impl eframe::App for App {
                 egui::Frame::group(ui.style()).fill(AMBER.gamma_multiply(0.15)).show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(format!("{} {} is available (you have {}).", engine().label(), u.latest, u.current)).color(AMBER));
+                        ui.label(RichText::new(tf!("{engine} {latest} is available (you have {current}).", engine = engine().label(), latest = u.latest, current = u.current)).color(AMBER));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if action(ui, "Later", "Hide until next launch", Tone::Neutral) { dismiss = true; }
-                            if podman::can_upgrade() && action(ui, "Update", &podman::upgrade_hint(), Tone::Primary) { upgrade = true; }
-                            if !u.url.is_empty() && action(ui, "What's new", "Open the release page", Tone::Neutral) { podman::open_url(&u.url); }
+                            if action(ui, t("Later"), t("Hide until next launch"), Tone::Neutral) { dismiss = true; }
+                            if podman::can_upgrade() && action(ui, t("Update"), &podman::upgrade_hint(), Tone::Primary) { upgrade = true; }
+                            if !u.url.is_empty() && action(ui, t("What's new"), t("Open the release page"), Tone::Neutral) { podman::open_url(&u.url); }
                         });
                     });
                 });
                 ui.add_space(6.0);
             }
             if self.detecting && self.tab != Tab::Settings {
-                ui.horizontal(|ui| { ui.spinner(); ui.label("Looking for a container engine…"); });
+                ui.horizontal(|ui| { ui.spinner(); ui.label(t("Looking for a container engine…")); });
                 return;
             }
             if let Some(d) = self.wsl_stopped.clone() {
                 egui::Frame::group(ui.style()).fill(AMBER.gamma_multiply(0.15)).show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(format!("WSL distro {d} is stopped. Tender does not start it until you ask.")).color(AMBER));
-                        if action(ui, "Start distro", "Start it again, with its containers", Tone::Primary) {
+                        ui.label(RichText::new(tf!("WSL distro {d} is stopped. Tender does not start it until you ask.", d = d)).color(AMBER));
+                        if action(ui, t("Start distro"), t("Start it again, with its containers"), Tone::Primary) {
                             self.wsl_stopped = None;
                             podman::keep_wsl_alive();
                             self.force = true;
@@ -542,47 +548,47 @@ impl eframe::App for App {
             }
             if let Some(e) = &self.offline {
                 // Two very different first-run problems: no CLI at all, or a CLI with no engine to talk to.
-                let (cli, label) = (engine().cli(), engine().label());
-                let missing = e.starts_with(&format!("{cli} not found"));
+                let label = engine().label();
+                let missing = e.starts_with(&podman::not_found_prefix());
                 egui::Frame::group(ui.style()).fill(RED.gamma_multiply(0.15)).show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    let msg = if missing { e.clone() } else { format!("{label} is not reachable: {}", e.lines().next().unwrap_or("")) };
+                    let msg = if missing { e.clone() } else { tf!("{label} is not reachable: {reason}", label = label, reason = e.lines().next().unwrap_or("")) };
                     ui.label(RichText::new(msg).color(RED));
                     if missing {
-                        ui.label(RichText::new("Tender works with Podman, Docker and nerdctl. Pick one in Settings.").weak());
+                        ui.label(RichText::new(t("Tender works with Podman, Docker and nerdctl. Pick one in Settings.")).weak());
                     } else if !is_podman {
-                        let start = if engine() == Engine::Docker { "Start Docker Desktop, Colima, OrbStack or Rancher Desktop" } else { "Start Rancher Desktop (containerd), Finch or Lima" };
-                        ui.label(RichText::new(format!("{start}, then Refresh.")).weak());
+                        let start = if engine() == Engine::Docker { t("Start Docker Desktop, Colima, OrbStack or Rancher Desktop, then Refresh.") } else { t("Start Rancher Desktop (containerd), Finch or Lima, then Refresh.") };
+                        ui.label(RichText::new(start).weak());
                     }
                     ui.horizontal(|ui| {
                         if missing {
-                            if action(ui, "Open Settings", "Choose the engine or set the path to its CLI", Tone::Neutral) { switch = Some(Tab::Settings); }
+                            if action(ui, t("Open Settings"), t("Choose the engine or set the path to its CLI"), Tone::Neutral) { switch = Some(Tab::Settings); }
                         } else if is_podman {
-                            if action(ui, "Start default machine", "podman machine start", Tone::Primary) { act = Some(Act::Exec(vec!["machine".into(), "start".into()])); }
-                            if action(ui, "New machine", "Create a Podman machine", Tone::Neutral) { new_machine = true; }
-                        } else if action(ui, "Refresh", "Try again", Tone::Primary) { self.force = true; }
+                            if action(ui, t("Start default machine"), "podman machine start", Tone::Primary) { act = Some(Act::Exec(vec!["machine".into(), "start".into()])); }
+                            if action(ui, t("New machine"), t("Create a Podman machine"), Tone::Neutral) { new_machine = true; }
+                        } else if action(ui, t("Refresh"), t("Try again"), Tone::Primary) { self.force = true; }
                     });
                 });
             }
-            let title = if self.tab == Tab::Settings { "Settings" } else { TABS.iter().find(|t| t.0 == self.tab).map_or("", |t| t.2) };
+            let title = tab_name(self.tab);
             ui.horizontal(|ui| {
                 ui.label(RichText::new(title).size(24.0).strong());
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if self.tab == Tab::Settings { return; }
                     match self.tab {
-                        Tab::Containers => { if action(ui, "+ Run image", "Run a container from an image", Tone::Primary) { act = Some(Act::Run(String::new())); } }
-                        Tab::Images => { if action(ui, "Pull image", "Download an image", Tone::Primary) { self.ask = Some((Ask::Pull, String::new())); } }
-                        Tab::Volumes => { if action(ui, "+ New volume", "Create a volume", Tone::Primary) { self.ask = Some((Ask::Volume, String::new())); } }
-                        Tab::Networks => { if action(ui, "+ New network", "Create a network", Tone::Primary) { self.ask = Some((Ask::Network, String::new())); } }
+                        Tab::Containers => { if action(ui, t("+ Run image"), t("Run a container from an image"), Tone::Primary) { act = Some(Act::Run(String::new())); } }
+                        Tab::Images => { if action(ui, t("Pull image"), t("Download an image"), Tone::Primary) { self.ask = Some((Ask::Pull, String::new())); } }
+                        Tab::Volumes => { if action(ui, t("+ New volume"), t("Create a volume"), Tone::Primary) { self.ask = Some((Ask::Volume, String::new())); } }
+                        Tab::Networks => { if action(ui, t("+ New network"), t("Create a network"), Tone::Primary) { self.ask = Some((Ask::Network, String::new())); } }
                         Tab::Machines
-                            if action(ui, "+ New machine", "Create a Podman virtual machine", Tone::Primary) => {
+                            if action(ui, t("+ New machine"), t("Create a Podman virtual machine"), Tone::Primary) => {
                                 self.machine = Some(new_machine_form());
                             }
                         _ => {}
                     }
-                    if action(ui, "Refresh", "Reload this list now", Tone::Neutral) { self.force = true; }
+                    if action(ui, t("Refresh"), t("Reload this list now"), Tone::Neutral) { self.force = true; }
                     if matches!(self.tab, Tab::Containers | Tab::Images | Tab::Volumes | Tab::Networks | Tab::Pods) {
-                        ui.add(egui::TextEdit::singleline(&mut self.filter).hint_text("Filter…").desired_width(180.0).margin(egui::Margin::symmetric(8, 5)));
+                        ui.add(egui::TextEdit::singleline(&mut self.filter).hint_text(t("Filter…")).desired_width(180.0).margin(egui::Margin::symmetric(8, 5)));
                     }
                 });
             });
@@ -610,8 +616,8 @@ impl eframe::App for App {
         if upgrade {
             self.update = None; // hides the button while it runs, so it cannot start twice
             self.busy += 1;
-            self.status = Some((true, format!("Updating {}…", engine().label()), Instant::now()));
-            self.upgrading = Some("Starting…".into());
+            self.status = Some((true, tf!("Updating {engine}…", engine = engine().label()), Instant::now()));
+            self.upgrading = Some(t("Starting…").into());
             let (tx, ctx) = (self.tx.clone(), ctx.clone());
             std::thread::spawn(move || {
                 let r = podman::upgrade_cli(|l| { let _ = tx.send(Msg::Upgrading(l)); ctx.request_repaint(); });
@@ -620,7 +626,7 @@ impl eframe::App for App {
             });
         }
         if new_machine { self.machine = Some(new_machine_form()); }
-        if let Some(t) = details { self.viewer = Some(Viewer::new("Error details".into(), t, None)); }
+        if let Some(d) = details { self.viewer = Some(Viewer::new(t("Error details").into(), d, None)); }
         self.dialogs(&ctx);
         if let Some(a) = act { self.apply(&ctx, a); }
         if let Some(t) = switch { self.tab = t; self.filter.clear(); self.force = true; self.fetching = false; }
@@ -637,41 +643,55 @@ impl App {
         let mut set_theme: Option<bool> = None;
         let mut set_zoom: Option<f32> = None;
 
-        section(ui, "Appearance", |ui| {
+        section(ui, t("Appearance"), |ui| {
             ui.horizontal(|ui| {
-                ui.label("Theme");
-                for (name, d) in [("Dark", true), ("Light", false)] {
+                ui.label(t("Theme"));
+                for (name, d) in [(t("Dark"), true), (t("Light"), false)] {
                     if ui.selectable_label(self.cfg.dark == d, name).clicked() && self.cfg.dark != d { set_theme = Some(d); }
                 }
             });
             ui.horizontal(|ui| {
-                ui.label("Interface size");
+                ui.label(t("Interface size"));
                 for z in [0.9_f32, 1.0, 1.1, 1.25, 1.5] {
                     if ui.selectable_label((self.cfg.zoom - z).abs() < 0.01, format!("{}%", (z * 100.0).round())).clicked() { set_zoom = Some(z); }
                 }
             });
+            // Shown once there is a language besides English to pick.
+            if !i18n::LANGS.is_empty() {
+                ui.horizontal(|ui| {
+                    ui.label(t("Language"));
+                    let choices = [("auto", t("Automatic")), ("en", "English")].into_iter().chain(i18n::LANGS.iter().map(|l| (l.0, l.1)));
+                    for (code, name) in choices {
+                        if ui.selectable_label(self.cfg.lang == code, name).clicked() && self.cfg.lang != code {
+                            self.cfg.lang = code.into();
+                            i18n::set(code);
+                            changed = true;
+                        }
+                    }
+                });
+            }
         });
 
-        section(ui, "Updates", |ui| {
+        section(ui, t("Updates"), |ui| {
             ui.horizontal(|ui| {
-                ui.label("Refresh lists every");
-                for (name, secs) in [("Off", 0), ("1 s", 1), ("3 s", 3), ("5 s", 5), ("10 s", 10), ("30 s", 30)] {
+                ui.label(t("Refresh lists every"));
+                for (name, secs) in [(t("Off"), 0), ("1 s", 1), ("3 s", 3), ("5 s", 5), ("10 s", 10), ("30 s", 30)] {
                     if ui.selectable_label(self.cfg.refresh == secs, name).clicked() { self.cfg.refresh = secs; changed = true; }
                 }
             });
-            ui.label(RichText::new("Only the open tab refreshes, and only while this window is focused. With Off, use the Refresh button.").weak().small());
-            if ui.checkbox(&mut self.cfg.check_updates, format!("Check for a new {} version when the app starts", engine().label())).changed() {
+            ui.label(RichText::new(t("Only the open tab refreshes, and only while this window is focused. With Off, use the Refresh button.")).weak().small());
+            if ui.checkbox(&mut self.cfg.check_updates, tf!("Check for a new {engine} version when the app starts", engine = engine().label())).changed() {
                 changed = true;
                 if !self.cfg.check_updates { self.update = None; }
             }
-            ui.label(RichText::new("Contacts github.com once per launch; nothing about your machine or containers is sent.").weak().small());
+            ui.label(RichText::new(t("Contacts github.com once per launch; nothing about your machine or containers is sent.")).weak().small());
         });
 
         let label = engine().label();
-        section(ui, &format!("Container engine · {label}"), |ui| {
+        section(ui, &tf!("Container engine · {engine}", engine = label), |ui| {
             ui.horizontal(|ui| {
-                ui.label("Engine");
-                for (name, key) in [("Auto", "auto"), ("Podman", "podman"), ("Docker", "docker"), ("nerdctl", "nerdctl")] {
+                ui.label(t("Engine"));
+                for (name, key) in [(t("Auto"), "auto"), ("Podman", "podman"), ("Docker", "docker"), ("nerdctl", "nerdctl")] {
                     if ui.selectable_label(self.cfg.engine == key, name).clicked() && self.cfg.engine != key {
                         // A path belongs to one engine, so an explicit switch drops it.
                         self.cfg.engine = key.into();
@@ -682,39 +702,41 @@ impl App {
                     }
                 }
             });
-            let now = if self.detecting { "Looking for a container engine…".to_string() } else { format!("Using {label}.") };
-            ui.label(RichText::new(format!("{now} Auto uses the first of Podman, Docker and nerdctl that can reach its engine.")).weak().small());
+            let now = if self.detecting { t("Looking for a container engine… Auto uses the first of Podman, Docker and nerdctl that can reach its engine.").to_string() } else { tf!("Using {engine}. Auto uses the first of Podman, Docker and nerdctl that can reach its engine.", engine = label) };
+            ui.label(RichText::new(now).weak().small());
             let cli = engine().cli();
             ui.horizontal(|ui| {
-                ui.label("Executable");
-                ui.add(egui::TextEdit::singleline(&mut self.path_edit).hint_text(format!("{cli}  (found automatically)")).desired_width(300.0).margin(egui::Margin::symmetric(8, 5)));
-                if action(ui, "Apply", &format!("Use this {cli} executable"), Tone::Primary) {
+                ui.label(t("Executable"));
+                ui.add(egui::TextEdit::singleline(&mut self.path_edit).hint_text(tf!("{cli}  (found automatically)", cli = cli)).desired_width(300.0).margin(egui::Margin::symmetric(8, 5)));
+                if action(ui, t("Apply"), &tf!("Use this {cli} executable", cli = cli), Tone::Primary) {
                     self.cfg.path = self.path_edit.trim().to_string();
                     changed = true;
                     repick = true;
                     test = true;
                 }
-                if action(ui, "Test", &format!("Run {cli} --version"), Tone::Neutral) { test = true; }
+                if action(ui, t("Test"), &tf!("Run {cli} --version", cli = cli), Tone::Neutral) { test = true; }
             });
             let exe = if cfg!(windows) { format!("{cli}.exe") } else { cli.to_string() };
             let needs = match engine() {
-                Engine::Podman => "Tender only needs the Podman CLI; the Podman Desktop app is not required.",
-                Engine::Docker => "Tender only needs the Docker CLI and an engine to talk to (Docker Desktop, Colima, OrbStack or Rancher Desktop).",
-                Engine::Nerdctl => "Tender needs nerdctl, or Finch (give the path to finch). Rancher Desktop in containerd mode and Lima provide nerdctl.",
+                Engine::Podman => t("Tender only needs the Podman CLI; the Podman Desktop app is not required."),
+                Engine::Docker => t("Tender only needs the Docker CLI and an engine to talk to (Docker Desktop, Colima, OrbStack or Rancher Desktop)."),
+                Engine::Nerdctl => t("Tender needs nerdctl, or Finch (give the path to finch). Rancher Desktop in containerd mode and Lima provide nerdctl."),
             };
-            ui.label(RichText::new(format!("{needs} Leave empty to find {cli} automatically, or give the full path to {exe}{wsl}.", wsl = if cfg!(windows) { format!(", or a command for a CLI inside WSL such as wsl -d Ubuntu -u root {cli}") } else { String::new() })).weak().small());
+            let leave = if cfg!(windows) { tf!("Leave empty to find {cli} automatically, or give the full path to {exe}, or a command for a CLI inside WSL such as wsl -d Ubuntu -u root {cli}.", cli = cli, exe = exe) } else { tf!("Leave empty to find {cli} automatically, or give the full path to {exe}.", cli = cli, exe = exe) };
+            ui.label(RichText::new(format!("{needs} {leave}")).weak().small());
         });
 
-        section(ui, "About", |ui| {
+        section(ui, t("About"), |ui| {
             ui.label(format!("Tender {}", env!("CARGO_PKG_VERSION")));
-            ui.label(RichText::new("A small native front end for the Podman, Docker and nerdctl CLIs.").weak().small());
+            ui.label(RichText::new(t("A small native front end for the Podman, Docker and nerdctl CLIs.")).weak().small());
             ui.add_space(4.0);
-            if let Some(p) = Settings::path() { ui.label(RichText::new(format!("Settings file: {}", p.display())).weak().small()); }
-            if action(ui, "Reset to defaults", "Restore every setting", Tone::Danger) { reset = true; }
+            if let Some(p) = Settings::path() { ui.label(RichText::new(tf!("Settings file: {path}", path = p.display())).weak().small()); }
+            if action(ui, t("Reset to defaults"), t("Restore every setting"), Tone::Danger) { reset = true; }
         });
 
         if reset {
             self.cfg = Settings::default();
+            i18n::set(&self.cfg.lang);
             self.path_edit.clear();
             repick = true;
             set_theme = Some(true);
@@ -736,11 +758,11 @@ impl App {
 
         if let Some((msg, args)) = self.confirm.clone() {
             let mut open = true;
-            egui::Window::new("Are you sure?").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).open(&mut open).show(ctx, |ui| {
+            egui::Window::new(t("Are you sure?")).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).open(&mut open).show(ctx, |ui| {
                 ui.label(msg);
                 ui.horizontal(|ui| {
-                    if action(ui, "Yes, do it", "Confirm", Tone::Danger) { exec = Some(args.clone()); self.confirm = None; }
-                    if action(ui, "Cancel", "Close without doing anything", Tone::Neutral) { self.confirm = None; }
+                    if action(ui, t("Yes, do it"), t("Confirm"), Tone::Danger) { exec = Some(args.clone()); self.confirm = None; }
+                    if action(ui, t("Cancel"), t("Close without doing anything"), Tone::Neutral) { self.confirm = None; }
                 });
             });
             if !open { self.confirm = None; }
@@ -748,15 +770,15 @@ impl App {
 
         if let Some((kind, text)) = self.ask.as_mut() {
             let (title, hint) = match kind {
-                Ask::Pull => ("Pull image", "docker.io/library/nginx:latest"),
-                Ask::Volume => ("New volume", "volume name"),
-                Ask::Network => ("New network", "network name"),
+                Ask::Pull => (t("Pull image"), "docker.io/library/nginx:latest"),
+                Ask::Volume => (t("New volume"), t("volume name")),
+                Ask::Network => (t("New network"), t("network name")),
             };
             let (mut open, mut go) = (true, false);
             egui::Window::new(title).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).open(&mut open).show(ctx, |ui| {
                 let r = ui.add(egui::TextEdit::singleline(text).hint_text(hint).desired_width(320.0));
                 r.request_focus();
-                go = action(ui, "OK", "Confirm", Tone::Primary) || ui.input(|i| i.key_pressed(egui::Key::Enter));
+                go = action(ui, t("OK"), t("Confirm"), Tone::Primary) || ui.input(|i| i.key_pressed(egui::Key::Enter));
             });
             if go && !text.trim().is_empty() {
                 let t = text.trim().to_string();
@@ -772,21 +794,21 @@ impl App {
 
         if let Some(f) = self.run.as_mut() {
             let (mut open, mut go) = (true, false);
-            egui::Window::new("Run a container").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).open(&mut open).show(ctx, |ui| {
+            egui::Window::new(t("Run a container")).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).open(&mut open).show(ctx, |ui| {
                 egui::Grid::new("runform").num_columns(2).show(ui, |ui| {
                     for (label, val, hint) in [
-                        ("Image", &mut f.image, "nginx:latest"),
-                        ("Name", &mut f.name, "optional"),
-                        ("Ports", &mut f.ports, "8080:80, 5432:5432"),
-                        ("Env", &mut f.env, "KEY=value, OTHER=1"),
-                        ("Volume", &mut f.volume, "myvol:/data"),
+                        (t("Image"), &mut f.image, "nginx:latest"),
+                        (t("Name"), &mut f.name, t("optional")),
+                        (t("Ports"), &mut f.ports, "8080:80, 5432:5432"),
+                        (t("Env"), &mut f.env, "KEY=value, OTHER=1"),
+                        (t("Volume"), &mut f.volume, "myvol:/data"),
                     ] {
                         ui.label(label);
                         ui.add(egui::TextEdit::singleline(val).hint_text(hint).desired_width(300.0));
                         ui.end_row();
                     }
                 });
-                go = action(ui, "Run", "Start the container", Tone::Primary);
+                go = action(ui, t("Run"), t("Start the container"), Tone::Primary);
             });
             if go && !f.image.trim().is_empty() {
                 let mut a: Vec<String> = vec!["run".into(), "-d".into()];
@@ -805,27 +827,27 @@ impl App {
 
         if let Some((m, err)) = self.machine.as_mut() {
             let (mut open, mut go) = (true, false);
-            egui::Window::new("New machine").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).open(&mut open).show(ctx, |ui| {
+            egui::Window::new(t("New machine")).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).open(&mut open).show(ctx, |ui| {
                 egui::Grid::new("machineform").num_columns(2).show(ui, |ui| {
-                    ui.label("Name");
+                    ui.label(t("Name"));
                     ui.add(egui::TextEdit::singleline(&mut m.name).hint_text("podman-machine-dev").desired_width(240.0));
                     ui.end_row();
-                    ui.label("CPUs");
+                    ui.label(t("CPUs"));
                     ui.add(egui::DragValue::new(&mut m.cpus).range(1..=64));
                     ui.end_row();
-                    ui.label("Memory (MB)");
+                    ui.label(t("Memory (MB)"));
                     ui.add(egui::DragValue::new(&mut m.mem_mb).range(512..=262144).speed(64));
                     ui.end_row();
-                    ui.label("Disk (GB)");
+                    ui.label(t("Disk (GB)"));
                     ui.add(egui::DragValue::new(&mut m.disk_gb).range(1..=4096));
                     ui.end_row();
                 });
-                ui.checkbox(&mut m.rootful, "Rootful (can use ports below 1024)");
-                ui.checkbox(&mut m.start, "Start it after creating");
-                let note = if cfg!(windows) { "Creating downloads the machine image the first time and can take minutes.\nOn WSL only one machine runs at a time, so starting this one stops the others." } else { "Creating downloads the machine image the first time and can take minutes." };
+                ui.checkbox(&mut m.rootful, t("Rootful (can use ports below 1024)"));
+                ui.checkbox(&mut m.start, t("Start it after creating"));
+                let note = if cfg!(windows) { format!("{}\n{}", t("Creating downloads the machine image the first time and can take minutes."), t("On WSL only one machine runs at a time, so starting this one stops the others.")) } else { t("Creating downloads the machine image the first time and can take minutes.").to_string() };
                 ui.label(RichText::new(note).weak().small());
                 if !err.is_empty() { ui.label(RichText::new(err.as_str()).color(RED)); }
-                go = action(ui, "Create", "Create the machine", Tone::Primary);
+                go = action(ui, t("Create"), t("Create the machine"), Tone::Primary);
             });
             if go {
                 match podman::machine_init_args(m) {
@@ -842,11 +864,11 @@ impl App {
             egui::Window::new(v.title.clone()).open(&mut open).default_size([760.0, 460.0]).show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     if v.logs_of.is_some() {
-                        if action(ui, "Refresh", "Reload the logs", Tone::Neutral) { reload = true; }
-                        ui.checkbox(&mut v.follow, "Follow");
+                        if action(ui, t("Refresh"), t("Reload the logs"), Tone::Neutral) { reload = true; }
+                        ui.checkbox(&mut v.follow, t("Follow"));
                     }
-                    if action(ui, "Copy", "Copy to the clipboard", Tone::Neutral) { ui.ctx().copy_text(v.text.clone()); }
-                    ui.add(egui::TextEdit::singleline(&mut v.find).hint_text("Search…").desired_width(180.0).margin(egui::Margin::symmetric(8, 5)));
+                    if action(ui, t("Copy"), t("Copy to the clipboard"), Tone::Neutral) { ui.ctx().copy_text(v.text.clone()); }
+                    ui.add(egui::TextEdit::singleline(&mut v.find).hint_text(t("Search…")).desired_width(180.0).margin(egui::Margin::symmetric(8, 5)));
                 });
                 let needle = v.find.to_lowercase();
                 let shown = if needle.is_empty() { v.text.clone() } else {

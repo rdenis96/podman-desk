@@ -1,5 +1,6 @@
 //! Thin wrapper over the `podman` CLI. Everything returns plain `serde_json::Value`
 //! so the UI reads only the fields it shows.
+use crate::i18n::{t, tf};
 use serde_json::Value;
 use std::process::Command;
 
@@ -72,9 +73,9 @@ pub fn install_hint() -> &'static str {
     match (engine(), cfg!(windows)) {
         (Engine::Podman, true) => "winget install Podman.CLI",
         (Engine::Podman, false) => "brew install podman",
-        (Engine::Docker, true) => "winget install Docker.DockerCLI, plus Docker Desktop or another engine to talk to",
-        (Engine::Docker, false) => "brew install docker, plus Docker Desktop, Colima or OrbStack to talk to",
-        (Engine::Nerdctl, _) => "see github.com/containerd/nerdctl, or set the path to finch or nerdctl",
+        (Engine::Docker, true) => t("winget install Docker.DockerCLI, plus Docker Desktop or another engine to talk to"),
+        (Engine::Docker, false) => t("brew install docker, plus Docker Desktop, Colima or OrbStack to talk to"),
+        (Engine::Nerdctl, _) => t("see github.com/containerd/nerdctl, or set the path to finch or nerdctl"),
     }
 }
 
@@ -155,17 +156,17 @@ pub fn stop_wsl() -> Result<String, String> {
     {
         use std::os::windows::process::CommandExt;
         let b = bin();
-        let w = wsl_words(&b).ok_or("The engine does not run in WSL")?;
-        let d = wsl_distro(&w).ok_or("Could not tell which WSL distro the engine runs in")?;
+        let w = wsl_words(&b).ok_or(t("The engine does not run in WSL"))?;
+        let d = wsl_distro(&w).ok_or(t("Could not tell which WSL distro the engine runs in"))?;
         let services = "systemctl stop docker.socket docker containerd podman.socket podman 2>/dev/null; true";
         let _ = Command::new("wsl.exe").args(["-d", &d, "-u", "root", "-e", "sh", "-c", services]).creation_flags(0x0800_0000).output();
-        let o = Command::new("wsl.exe").args(["--terminate", &d]).creation_flags(0x0800_0000).output().map_err(|e| format!("Cannot run wsl.exe: {e}"))?;
+        let o = Command::new("wsl.exe").args(["--terminate", &d]).creation_flags(0x0800_0000).output().map_err(|e| tf!("Cannot run wsl.exe: {error}", error = e))?;
         STARTED.lock().unwrap().clear(); // the next start brings the keep-alive back
         let text = wsl_text(&o.stdout);
-        if o.status.success() { Ok(d) } else { Err(format!("Could not stop WSL distro {d}: {text}")) }
+        if o.status.success() { Ok(d) } else { Err(tf!("Could not stop WSL distro {d}: {text}", d = d, text = text)) }
     }
     #[cfg(not(windows))]
-    { Err("WSL exists only on Windows".into()) }
+    { Err(t("WSL exists only on Windows").into()) }
 }
 
 /// A CLI inside WSL: WSL stops an idle distro, and its containers with it, so Tender starts a hidden keep-alive in it.
@@ -214,7 +215,10 @@ pub fn detect() -> Engine {
     installed.first().copied().unwrap_or(Engine::Podman)
 }
 
-fn not_found(e: std::io::Error) -> String { format!("{} not found ({e}). Install it ({}) or set its path in Settings", engine().cli(), install_hint()) }
+/// The start of `not_found`'s message, in the active language: how the UI tells "no CLI at all" from "a CLI with no engine".
+pub fn not_found_prefix() -> String { tf!("{cli} not found", cli = engine().cli()) }
+
+fn not_found(e: std::io::Error) -> String { format!("{} ({e}). {}", not_found_prefix(), tf!("Install it ({hint}) or set its path in Settings", hint = install_hint())) }
 
 fn text_of(out: std::process::Output) -> Result<String, String> {
     let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
@@ -231,7 +235,7 @@ pub fn run(args: &[&str]) -> Result<String, String> {
     // nerdctl and Podman exit 0 when `rm -f` removed nothing (nerdctl puts its error on stderr only); every engine prints what it did remove.
     if args.first() == Some(&"rm") && out.status.success() && String::from_utf8_lossy(&out.stdout).trim().is_empty() {
         let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        return Err(if err.is_empty() { "Nothing was removed: the container is already gone".into() } else { err });
+        return Err(if err.is_empty() { t("Nothing was removed: the container is already gone").into() } else { err });
     }
     text_of(out)
 }
@@ -259,7 +263,7 @@ fn output_within(c: &mut Command, secs: u64) -> std::io::Result<Option<std::proc
 pub fn run_within(args: &[&str], secs: u64) -> Result<String, String> {
     match output_within(cmd().args(args), secs).map_err(not_found)? {
         Some(out) => text_of(out),
-        None => Err(format!("{} did not answer within {secs} s", engine().cli())),
+        None => Err(tf!("{cli} did not answer within {secs} s", cli = engine().cli(), secs = secs)),
     }
 }
 
@@ -273,7 +277,7 @@ pub fn json(args: &[&str]) -> Result<Value, String> {
     if s.is_empty() {
         return Ok(Value::Array(vec![]));
     }
-    serde_json::from_str(&s).map_err(|e| format!("bad JSON from podman: {e}"))
+    serde_json::from_str(&s).map_err(|e| tf!("bad JSON from {cli}: {error}", cli = engine().cli(), error = e))
 }
 
 /// Interleaves the two streams by their `-t` timestamps (same offset on every line, so text order works).
@@ -294,7 +298,7 @@ pub fn logs(id: &str) -> Result<String, String> {
 /// Opens an interactive shell (bash if the image has it, else sh) in a new console window.
 /// A quick probe first, so a container without a shell or not running gives a readable error instead of a window that flashes shut.
 pub fn open_shell(id: &str) -> Result<(), String> {
-    run(&["exec", id, "sh", "-c", "true"]).map_err(|e| format!("Cannot open a shell: {e}"))?;
+    run(&["exec", id, "sh", "-c", "true"]).map_err(|e| tf!("Cannot open a shell: {error}", error = e))?;
     #[cfg(target_os = "macos")]
     { mac_terminal(&shell_line(&bin(), id)) }
     #[cfg(windows)]
@@ -303,10 +307,10 @@ pub fn open_shell(id: &str) -> Result<(), String> {
         let mut c = base(bin());
         c.args(["exec", "-it", id, "sh", "-c", SHELL_PICK]);
         c.creation_flags(0x0000_0010); // CREATE_NEW_CONSOLE; no cmd.exe, so paths with spaces are fine
-        c.spawn().map(|_| ()).map_err(|e| format!("Cannot start {}: {e}", engine().cli()))
+        c.spawn().map(|_| ()).map_err(|e| tf!("Cannot start {cli}: {error}", cli = engine().cli(), error = e))
     }
     #[cfg(not(any(windows, target_os = "macos")))]
-    { Err("Opening a shell is supported on Windows and macOS only".into()) }
+    { Err(t("Opening a shell is supported on Windows and macOS only").into()) }
 }
 
 const SHELL_PICK: &str = "command -v bash >/dev/null 2>&1 && exec bash || exec sh";
@@ -330,7 +334,7 @@ fn terminal_script(line: &str) -> String {
 /// Runs a shell command line in a new Terminal window so progress and errors stay visible.
 #[cfg(target_os = "macos")]
 fn mac_terminal(line: &str) -> Result<(), String> {
-    Command::new("osascript").args(["-e", &terminal_script(line)]).spawn().map(|_| ()).map_err(|e| format!("Cannot open Terminal: {e}"))
+    Command::new("osascript").args(["-e", &terminal_script(line)]).spawn().map(|_| ()).map_err(|e| tf!("Cannot open Terminal: {error}", error = e))
 }
 
 // ---- small JSON readers used by the UI ----
@@ -370,11 +374,11 @@ pub struct NewMachine { pub name: String, pub cpus: u32, pub mem_mb: u32, pub di
 /// Arguments for `podman machine init`. The name goes straight to the CLI, so it is limited to safe characters.
 pub fn machine_init_args(m: &NewMachine) -> Result<Vec<String>, String> {
     let name = m.name.trim();
-    if name.is_empty() { return Err("Give the machine a name".into()); }
+    if name.is_empty() { return Err(t("Give the machine a name").into()); }
     if !name.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c)) || name.starts_with('-') {
-        return Err("Use letters, digits, - _ . only (not starting with -)".into());
+        return Err(t("Use letters, digits, - _ . only (not starting with -)").into());
     }
-    if m.cpus == 0 || m.mem_mb < 512 || m.disk_gb == 0 { return Err("Need at least 1 CPU, 512 MB memory and 1 GB disk".into()); }
+    if m.cpus == 0 || m.mem_mb < 512 || m.disk_gb == 0 { return Err(t("Need at least 1 CPU, 512 MB memory and 1 GB disk").into()); }
     let mut a: Vec<String> = ["machine", "init", "--cpus"].map(String::from).into();
     a.extend([m.cpus.to_string(), "--memory".into(), m.mem_mb.to_string(), "--disk-size".into(), m.disk_gb.to_string()]);
     if m.rootful { a.push("--rootful".into()); }
@@ -419,14 +423,14 @@ else exit 5; fi"#;
 #[cfg(windows)]
 fn wsl_pkg(action: &str, on_line: impl FnMut(String)) -> Result<String, String> {
     let b = bin();
-    let w = wsl_words(&b).ok_or("not a WSL CLI")?;
+    let w = wsl_words(&b).ok_or(t("not a WSL CLI"))?;
     let mut c = base("wsl.exe".into());
     c.args(wsl_root(&w)).args(["sh", "-c", WSL_PKG, "sh", action, w[w.len() - 1]]);
     let (code, out, err) = stream(c, on_line)?;
     match code {
         Some(0) => Ok(out.trim().to_string()),
-        Some(4) => Err(format!("{} was not installed from a package, so Tender cannot update it", w[w.len() - 1])),
-        Some(3 | 5) => Err("no package manager Tender knows (apt, dnf) for this CLI".into()),
+        Some(4) => Err(tf!("{cli} was not installed from a package, so Tender cannot update it", cli = w[w.len() - 1])),
+        Some(3 | 5) => Err(t("no package manager Tender knows (apt, dnf) for this CLI").into()),
         _ => Err(last_lines(&format!("{out}\n{err}"))),
     }
 }
@@ -518,8 +522,8 @@ pub fn can_upgrade() -> bool { is_wsl() || !(cfg!(windows) && engine() == Engine
 
 /// What the Update button does, for its tooltip.
 pub fn upgrade_hint() -> String {
-    if is_wsl() { return "Upgrades its package inside WSL, in the background".into(); }
-    if cfg!(windows) { "Runs winget upgrade in the background".into() } else { format!("Runs brew upgrade {} in the background", engine().cli()) }
+    if is_wsl() { return t("Upgrades its package inside WSL, in the background").into(); }
+    if cfg!(windows) { t("Runs winget upgrade in the background").into() } else { tf!("Runs brew upgrade {cli} in the background", cli = engine().cli()) }
 }
 
 /// Upgrades the CLI with no window: apt or dnf inside WSL, winget on Windows, Homebrew on macOS.
@@ -529,22 +533,22 @@ pub fn upgrade_cli(on_line: impl FnMut(String)) -> Result<String, String> {
     let e = engine();
     #[cfg(windows)]
     {
-        if is_wsl() { return wsl_pkg("up", on_line).map(|_| format!("{} updated", e.label())); }
-        let id = match e { Engine::Podman => "Podman.CLI", Engine::Docker => "Docker.DockerCLI", Engine::Nerdctl => return Err("nerdctl has no winget package".into()) };
+        if is_wsl() { return wsl_pkg("up", on_line).map(|_| tf!("{engine} updated", engine = e.label())); }
+        let id = match e { Engine::Podman => "Podman.CLI", Engine::Docker => "Docker.DockerCLI", Engine::Nerdctl => return Err(t("nerdctl has no winget package").into()) };
         let mut c = base("winget".into());
         c.args(["upgrade", "--id", id, "--exact", "--silent", "--disable-interactivity", "--accept-package-agreements", "--accept-source-agreements"]);
-        let (code, out, _) = stream(c, on_line).map_err(|err| format!("winget not found ({err}); update {} the way you installed it", e.label()))?;
-        if code == Some(0) { Ok(format!("{} updated with winget", e.label())) } else { Err(format!("winget could not update {}:\n{}", e.label(), last_lines(&out))) }
+        let (code, out, _) = stream(c, on_line).map_err(|err| tf!("winget not found ({err}); update {engine} the way you installed it", err = err, engine = e.label()))?;
+        if code == Some(0) { Ok(tf!("{engine} updated with winget", engine = e.label())) } else { Err(format!("{}\n{}", tf!("winget could not update {engine}:", engine = e.label()), last_lines(&out))) }
     }
     #[cfg(target_os = "macos")]
     {
         let mut c = base("brew".into());
         c.args(["upgrade", e.cli()]);
-        let (code, out, err) = stream(c, on_line).map_err(|err| format!("Homebrew not found ({err}); update {} the way you installed it", e.label()))?;
-        if code == Some(0) { Ok(format!("{} updated with Homebrew", e.label())) } else { Err(last_lines(&format!("{out}\n{err}"))) }
+        let (code, out, err) = stream(c, on_line).map_err(|err| tf!("Homebrew not found ({err}); update {engine} the way you installed it", err = err, engine = e.label()))?;
+        if code == Some(0) { Ok(tf!("{engine} updated with Homebrew", engine = e.label())) } else { Err(last_lines(&format!("{out}\n{err}"))) }
     }
     #[cfg(not(any(windows, target_os = "macos")))]
-    { let _ = on_line; Err(format!("Update {} with your package manager", e.label())) }
+    { let _ = on_line; Err(tf!("Update {engine} with your package manager", engine = e.label())) }
 }
 
 /// One row of `podman stats`; the CLI prints every number as text with units.
@@ -625,10 +629,10 @@ pub fn ago(unix: i64) -> String {
         .unwrap_or(0);
     let d = (now - unix).max(0);
     match d {
-        0..=59 => "just now".into(),
-        60..=3599 => format!("{} min ago", d / 60),
-        3600..=86399 => format!("{} h ago", d / 3600),
-        _ => format!("{} d ago", d / 86400),
+        0..=59 => t("just now").into(),
+        60..=3599 => tf!("{n} min ago", n = d / 60),
+        3600..=86399 => tf!("{n} h ago", n = d / 3600),
+        _ => tf!("{n} d ago", n = d / 86400),
     }
 }
 
