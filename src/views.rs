@@ -1,5 +1,5 @@
 //! One list view per tab. Every row is a rounded card: status dot, title + subtitle, actions on the right.
-use crate::podman::{ago, engine, first_name, human_size, ports, s, since, Stat};
+use crate::podman::{ago, engine, first_name, human_size, open_url, port_items, ports, s, since, Stat};
 use crate::i18n::{t, tf};
 use crate::{Act, AMBER, GREEN, RED};
 use eframe::egui::{self, collapsing_header::CollapsingState, Align, Color32, Layout, RichText};
@@ -30,13 +30,25 @@ fn dot(ui: &mut egui::Ui, color: Color32) {
 
 type Metrics = Vec<(&'static str, String)>;
 
-fn titles(ui: &mut egui::Ui, title: &str, sub: &str, metrics: &Metrics) {
+fn titles(ui: &mut egui::Ui, title: &str, sub: &str, links: &[(String, Option<u64>)], metrics: &Metrics) {
     ui.vertical(|ui| {
         ui.spacing_mut().item_spacing.y = 2.0;
         ui.set_max_width((ui.available_width() - ACTIONS_W).max(140.0));
         ui.add(egui::Label::new(RichText::new(title).strong().size(14.5)).truncate());
         if !sub.is_empty() {
             ui.add(egui::Label::new(RichText::new(sub).weak().size(12.0)).truncate());
+        }
+        if !links.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.label(RichText::new(t("Ports")).weak().size(11.5));
+                for (text, open) in links {
+                    match open {
+                        Some(p) => { if ui.link(RichText::new(text).size(12.0)).on_hover_text(tf!("Open http://localhost:{port}", port = p)).clicked() { open_url(&format!("http://localhost:{p}")); } }
+                        None => { ui.label(RichText::new(text).size(12.0)); }
+                    }
+                }
+            });
         }
         if !metrics.is_empty() {
             // Clip to the title column so a long line never runs under the buttons.
@@ -62,15 +74,15 @@ fn titles(ui: &mut egui::Ui, title: &str, sub: &str, metrics: &Metrics) {
 
 /// Actions are added right-to-left, so list them in reverse of how they should read.
 fn row(ui: &mut egui::Ui, status: Option<Color32>, title: &str, sub: &str, actions: impl FnOnce(&mut egui::Ui)) {
-    row_m(ui, status, title, sub, &vec![], actions);
+    row_m(ui, status, title, sub, &[], &vec![], actions);
 }
 
-fn row_m(ui: &mut egui::Ui, status: Option<Color32>, title: &str, sub: &str, metrics: &Metrics, actions: impl FnOnce(&mut egui::Ui)) {
+fn row_m(ui: &mut egui::Ui, status: Option<Color32>, title: &str, sub: &str, links: &[(String, Option<u64>)], metrics: &Metrics, actions: impl FnOnce(&mut egui::Ui)) {
     card_frame(ui).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal(|ui| {
             if let Some(c) = status { dot(ui, c); }
-            titles(ui, title, sub, metrics);
+            titles(ui, title, sub, links, metrics);
             ui.with_layout(Layout::right_to_left(Align::Center), actions);
         });
     });
@@ -250,7 +262,7 @@ fn group(ui: &mut egui::Ui, name: &str, members: &[&Value], stats: &Stats, act: 
         CollapsingState::load_with_default_open(ui.ctx(), id, false)
             .show_header(ui, |ui| {
                 dot(ui, color);
-                titles(ui, name, &sub, &sum_metrics(&members.iter().filter_map(|c| stat_of(stats, s(c, "Id"))).collect::<Vec<_>>()));
+                titles(ui, name, &sub, &[], &sum_metrics(&members.iter().filter_map(|c| stat_of(stats, s(c, "Id"))).collect::<Vec<_>>()));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if danger(ui, t("Remove all"), t("Remove every container in this group")) {
                         *act = Some(Act::Confirm(tf!("Remove all {n} containers in {name}? Their anonymous volumes go too; named volumes stay.", n = ids.len(), name = name), rm_args(&ids)));
@@ -273,8 +285,7 @@ fn group(ui: &mut egui::Ui, name: &str, members: &[&Value], stats: &Stats, act: 
 fn container_row(ui: &mut egui::Ui, c: &Value, stats: &Stats, act: &mut Option<Act>) {
     let (id, state, name) = (s(c, "Id").to_string(), s(c, "State"), first_name(c));
     let mut sub = s(c, "Image").to_string();
-    let p = ports(c);
-    if !p.is_empty() { sub = format!("{sub}  ·  {p}"); }
+    let links = port_items(c);
     let started = c.get("StartedAt").and_then(Value::as_i64).unwrap_or(0);
     if let Some(code) = exit_code(c) { sub = tf!("Exited ({code})  ·  {sub}", code = code, sub = sub); }
     sub = if state == "running" && started > 0 {
@@ -283,7 +294,7 @@ fn container_row(ui: &mut egui::Ui, c: &Value, stats: &Stats, act: &mut Option<A
         tf!("{sub}  ·  created {time}", sub = sub, time = ago(c.get("Created").and_then(Value::as_i64).unwrap_or(0)))
     };
     let metrics = if state == "running" { stat_of(stats, &id).map(container_metrics).unwrap_or_default() } else { vec![] };
-    row_m(ui, Some(state_color(c)), &name, &sub, &metrics, |ui| {
+    row_m(ui, Some(state_color(c)), &name, &sub, &links, &metrics, |ui| {
         if danger(ui, t("Remove"), t("Remove container")) { *act = Some(Act::Confirm(tf!("Remove container {name}? Its anonymous volumes go too; named volumes stay.", name = name), rm_args(std::slice::from_ref(&id)))); }
         if btn(ui, t("Info"), t("Inspect")) { *act = Some(Act::Inspect(name.clone(), vec!["inspect".into(), id.clone()])); }
         if btn(ui, t("Logs"), t("Show logs")) { *act = Some(Act::Logs(id.clone())); }
