@@ -37,7 +37,26 @@ pub fn set_engine(e: Engine) {
 #[cfg(any(test, target_os = "macos"))]
 const MAC_DIRS: [&str; 4] = ["/opt/homebrew/bin", "/usr/local/bin", "/opt/podman/bin", "/Applications/Docker.app/Contents/Resources/bin"];
 
+/// Where Docker Desktop, Rancher Desktop and Podman install their CLIs on Windows. An app started before the install
+/// has a PATH without them, and Docker Desktop's credential helper (needed to pull) lives only there.
+#[cfg(windows)]
+fn win_dirs() -> Vec<std::path::PathBuf> {
+    let env = |k: &str| std::env::var_os(k).map(std::path::PathBuf::from);
+    [
+        env("ProgramFiles").map(|p| p.join(r"Docker\Docker\resources\bin")),
+        env("USERPROFILE").map(|p| p.join(r".rd\bin")),
+        env("LOCALAPPDATA").map(|p| p.join(r"Programs\Podman")),
+        env("ProgramFiles").map(|p| p.join(r"RedHat\Podman")),
+    ].into_iter().flatten().collect()
+}
+
 fn default_bin(e: Engine) -> String {
+    #[cfg(windows)]
+    {
+        let exe = format!("{}.exe", e.cli());
+        let on_path = std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(&exe).is_file()));
+        if !on_path && let Some(p) = win_dirs().into_iter().map(|d| d.join(&exe)).find(|p| p.is_file()) { return p.to_string_lossy().into(); }
+    }
     #[cfg(target_os = "macos")]
     if let Some(p) = MAC_DIRS.iter().map(|d| format!("{d}/{}", e.cli())).find(|p| std::path::Path::new(p).exists()) { return p; }
     e.cli().into()
@@ -59,12 +78,25 @@ pub fn install_hint() -> &'static str {
     }
 }
 
+/// `wsl -d Ubuntu -u root nerdctl`: a CLI that exists only inside a WSL distro, run through wsl.exe.
+fn wsl_words(bin: &str) -> Option<Vec<&str>> {
+    let w: Vec<&str> = bin.split_whitespace().collect();
+    (cfg!(windows) && w.len() > 1 && (w[0].eq_ignore_ascii_case("wsl") || w[0].eq_ignore_ascii_case("wsl.exe"))).then_some(w)
+}
+
 fn base(bin: String) -> Command {
-    let mut c = Command::new(bin);
+    let mut c = match wsl_words(&bin) {
+        Some(w) => { let mut c = Command::new("wsl.exe"); c.args(&w[1..]); c }
+        None => Command::new(&bin),
+    };
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        // Appended, so the user's own PATH order still wins; it only fills in helpers (docker-credential-desktop) the CLI looks up.
+        let mut dirs: Vec<std::path::PathBuf> = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default();
+        dirs.extend(win_dirs());
+        if let Ok(p) = std::env::join_paths(dirs) { c.env("PATH", p); }
     }
     #[cfg(target_os = "macos")]
     {
@@ -83,6 +115,7 @@ fn works(e: Engine, args: &[&str]) -> bool {
 
 /// `docker.exe`, `/usr/local/bin/nerdctl`, `finch` (nerdctl-based) -> the engine they speak.
 fn engine_of_path(p: &str) -> Option<Engine> {
+    let p = wsl_words(p).and_then(|w| w.last().copied()).unwrap_or(p);
     let stem = std::path::Path::new(p).file_stem()?.to_str()?.to_ascii_lowercase();
     if stem == "finch" { Some(Engine::Nerdctl) } else { Engine::from_name(&stem) }
 }
@@ -139,7 +172,7 @@ pub fn open_shell(id: &str) -> Result<(), String> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        let mut c = Command::new(bin());
+        let mut c = base(bin());
         c.args(["exec", "-it", id, "sh", "-c", SHELL_PICK]);
         c.creation_flags(0x0000_0010); // CREATE_NEW_CONSOLE; no cmd.exe, so paths with spaces are fine
         c.spawn().map(|_| ()).map_err(|e| format!("Cannot start {}: {e}", engine().cli()))
@@ -425,6 +458,39 @@ mod tests {
         assert!(MAC_DIRS.contains(&"/opt/homebrew/bin"));
     }
 
+    /// Live check against a real engine: `TENDER_ENGINE=docker [TENDER_PATH=...] cargo test live_engine -- --ignored --nocapture`.
+    /// Reads every list Tender shows, then runs, stops, starts and removes one throwaway `demo-tender-smoke` container.
+    #[test]
+    #[ignore]
+    fn live_engine() {
+        set_binary(&std::env::var("TENDER_PATH").unwrap_or_default());
+        let e = std::env::var("TENDER_ENGINE").ok().and_then(|n| Engine::from_name(&n)).unwrap_or_else(detect);
+        set_engine(e);
+        println!("engine {e:?}: {}", run(&["--version"]).unwrap());
+        let n = |args: &[&str]| { let v = json(args).unwrap_or_else(|err| panic!("{args:?}: {err}")); v.as_array().map_or(1, Vec::len) };
+        println!("containers {} images {} volumes {} networks {}", n(&["ps", "-a", "--format", "json"]), n(&["images", "--format", "json"]), n(&["volume", "ls", "--format", "json"]), n(&["network", "ls", "--format", "json"]));
+        let info = json(&["info", "--format", "json"]).unwrap();
+        println!("info cpus {} mem {} | df rows {}", info["host"]["cpus"], info["host"]["memTotal"], n(&["system", "df", "--format", "json"]));
+        let _ = run(&["rm", "-f", "demo-tender-smoke"]);
+        run(&["pull", "docker.io/library/alpine:latest"]).unwrap();
+        run(&["run", "-d", "--name", "demo-tender-smoke", "-p", "18080:80", "-e", "A=1", "docker.io/library/alpine:latest", "sh", "-c", "echo hello; sleep 300"]).unwrap();
+        let ps = json(&["ps", "-a", "--format", "json"]).unwrap();
+        let c = ps.as_array().unwrap().iter().find(|c| first_name(c) == "demo-tender-smoke").expect("demo container listed").clone();
+        let id = s(&c, "Id").to_string();
+        assert_eq!(s(&c, "State"), "running");
+        assert_eq!(ports(&c), "18080:80");
+        assert!(c["Created"].as_i64().unwrap() > 1_700_000_000, "created time parsed");
+        let st = parse_stats(&json(&["stats", "--no-stream", "--format", "json"]).unwrap());
+        assert!(st.iter().any(|x| id.starts_with(&x.id)), "stats keyed by short id");
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        assert!(logs(&id).unwrap().contains("hello"), "logs");
+        assert!(run(&["inspect", &id]).unwrap().contains("demo-tender-smoke"), "inspect");
+        run(&["exec", &id, "sh", "-c", "true"]).expect("shell probe");
+        for a in [["stop", id.as_str()], ["start", id.as_str()], ["restart", id.as_str()]] { run(&a).unwrap_or_else(|err| panic!("{a:?}: {err}")); }
+        run(&["rm", "-f", &id]).unwrap();
+        println!("run/stop/start/restart/rm, logs, inspect, exec, stats: ok");
+    }
+
     #[test]
     fn engine_from_path() {
         assert_eq!(engine_of_path("docker.exe"), Some(Engine::Docker));
@@ -434,6 +500,10 @@ mod tests {
         assert_eq!(engine_of_path("Podman.EXE"), Some(Engine::Podman));
         assert_eq!(engine_of_path("/usr/bin/runc"), None);
         assert_eq!(engine_of_path(""), None);
+        if cfg!(windows) {
+            assert_eq!(engine_of_path("wsl -d Ubuntu -u root nerdctl"), Some(Engine::Nerdctl));
+            assert_eq!(engine_of_path(r"C:\Program Files\Docker\Docker\resources\bin\docker.exe"), Some(Engine::Docker));
+        }
     }
 
     #[test]

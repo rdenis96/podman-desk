@@ -626,7 +626,7 @@ impl App {
                 Engine::Docker => "Tender only needs the Docker CLI and an engine to talk to (Docker Desktop, Colima, OrbStack or Rancher Desktop).",
                 Engine::Nerdctl => "Tender needs nerdctl, or Finch (give the path to finch). Rancher Desktop in containerd mode and Lima provide nerdctl.",
             };
-            ui.label(RichText::new(format!("{needs} Leave empty to find {cli} automatically, or give the full path to {exe}.")).weak().small());
+            ui.label(RichText::new(format!("{needs} Leave empty to find {cli} automatically, or give the full path to {exe}{wsl}.", wsl = if cfg!(windows) { format!(", or a command for a CLI inside WSL such as wsl -d Ubuntu -u root {cli}") } else { String::new() })).weak().small());
         });
 
         section(ui, "About", |ui| {
