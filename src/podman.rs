@@ -307,7 +307,10 @@ pub fn ports(v: &Value) -> String {
             a.iter()
                 .map(|p| {
                     let g = |k| p.get(k).and_then(Value::as_u64).unwrap_or(0);
-                    format!("{}:{}", g("host_port"), g("container_port"))
+                    let r = g("range").max(1);
+                    let span = |x: u64| if r > 1 { format!("{x}-{}", x + r - 1) } else { x.to_string() };
+                    let proto = match p.get("protocol").and_then(Value::as_str) { None | Some("" | "tcp") => String::new(), Some(x) => format!("/{x}") };
+                    format!("{}:{}{proto}", span(g("host_port")), span(g("container_port")))
                 })
                 .collect::<Vec<_>>()
                 .join(", ")

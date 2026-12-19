@@ -64,16 +64,21 @@ fn state_of(status: &str) -> String {
     l.split_whitespace().next().unwrap_or("unknown").to_string()
 }
 
-/// "127.0.0.1:5432->5432/tcp, [::]:5432->5432/tcp, 8080/tcp" -> [{host_port, container_port}], IPv4/IPv6 duplicates merged.
+/// "127.0.0.1:5432->5432/tcp, [::]:5432->5432/tcp, 0.0.0.0:18090-18092->80-82/udp, 8080/tcp" -> Podman's
+/// [{host_port, container_port, range, protocol}], IPv4/IPv6 duplicates merged. Unpublished ports are skipped.
 fn ports_of(t: &str) -> Vec<Value> {
-    let mut seen: Vec<(u64, u64)> = vec![];
+    // "80-82" -> (80, 3); "80" -> (80, 1)
+    let span = |x: &str| { let (a, b) = x.split_once('-').unwrap_or((x, x)); let a = a.parse::<u64>().ok()?; Some((a, b.parse::<u64>().ok()?.checked_sub(a)? + 1)) };
+    let mut seen: Vec<(u64, u64, u64, String)> = vec![];
     for p in t.split(',') {
         let Some((host, cont)) = p.trim().split_once("->") else { continue };
-        let host = host.rsplit(':').next().and_then(|x| x.parse::<u64>().ok());
-        let cont = cont.split('/').next().and_then(|x| x.parse::<u64>().ok());
-        if let (Some(h), Some(c)) = (host, cont) && !seen.contains(&(h, c)) { seen.push((h, c)); }
+        let (cont, proto) = cont.split_once('/').unwrap_or((cont, "tcp"));
+        if let (Some((h, _)), Some((c, r))) = (host.rsplit(':').next().and_then(span), span(cont)) {
+            let k = (h, c, r, proto.to_string());
+            if !seen.contains(&k) { seen.push(k); }
+        }
     }
-    seen.into_iter().map(|(h, c)| json!({ "host_port": h, "container_port": c })).collect()
+    seen.into_iter().map(|(h, c, r, p)| json!({ "host_port": h, "container_port": c, "range": r, "protocol": p })).collect()
 }
 
 /// "a=1,b=2" -> {"a":"1","b":"2"}. A comma inside a value splits it, which only matters for labels nobody groups by.
@@ -215,6 +220,16 @@ mod tests {
         assert_eq!(crate::podman::ports(&c), "5432:5432"); // IPv4 and IPv6 rows merged
         assert_eq!(c["Created"], 1_797_672_833);
         assert!(c["StartedAt"].as_i64().unwrap() > 0);
+    }
+
+    #[test]
+    fn port_ranges_and_protocols() {
+        let p = |t: &str| crate::podman::ports(&json!({ "Ports": ports_of(t) }));
+        assert_eq!(p("0.0.0.0:18090-18092->80-82/tcp, [::]:18090-18092->80-82/tcp"), "18090-18092:80-82");
+        assert_eq!(p("0.0.0.0:53->53/tcp, 0.0.0.0:53->53/udp"), "53:53, 53:53/udp");
+        assert_eq!(p("127.0.0.1:5432->5432/tcp, 8080/tcp"), "5432:5432");
+        // Podman's own shape: range is the count of ports
+        assert_eq!(crate::podman::ports(&json!({ "Ports": [{ "host_ip": "", "host_port": 9000, "container_port": 80, "range": 3, "protocol": "udp" }] })), "9000-9002:80-82/udp");
     }
 
     #[test]
