@@ -1535,7 +1535,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "podman-desk"
+name = "tender"
 version = "0.1.0"
 dependencies = [
  "eframe",

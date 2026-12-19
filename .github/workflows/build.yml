@@ -23,16 +23,16 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory dist | Out-Null
-          Copy-Item target/release/podman-desk.exe, install.ps1, README.md, LICENSE dist/
-          Compress-Archive dist/* podman-desk-windows.zip
+          Copy-Item target/release/tender.exe, install.ps1, README.md, LICENSE dist/
+          Compress-Archive dist/* tender-windows.zip
       - uses: actions/upload-artifact@v4
         continue-on-error: true # the account's artifact storage quota can be full; releases do not need it
         with:
-          name: podman-desk-windows
-          path: podman-desk-windows.zip
+          name: tender-windows
+          path: tender-windows.zip
       - name: Release
         if: startsWith(github.ref, 'refs/tags/v')
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "${{ github.ref_name }}" podman-desk-windows.zip --generate-notes --title "${{ github.ref_name }}"
+        run: gh release create "${{ github.ref_name }}" tender-windows.zip --generate-notes --title "${{ github.ref_name }}"

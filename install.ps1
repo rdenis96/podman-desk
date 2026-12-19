@@ -1,11 +1,11 @@
-# Adds Start menu and Desktop shortcuts for the podman-desk.exe that sits next to this script.
+# Adds Start menu and Desktop shortcuts for the tender.exe that sits next to this script.
 # Nothing is copied: keep the folder where it is. Remove the shortcuts to uninstall.
-$exe = Join-Path $PSScriptRoot 'podman-desk.exe'
-if (-not (Test-Path $exe)) { Write-Error "podman-desk.exe not found next to install.ps1"; exit 1 }
+$exe = Join-Path $PSScriptRoot 'tender.exe'
+if (-not (Test-Path $exe)) { Write-Error "tender.exe not found next to install.ps1"; exit 1 }
 $shell = New-Object -ComObject WScript.Shell
 $targets = @(
-    (Join-Path ([Environment]::GetFolderPath('Programs')) 'Podman Desk.lnk'),
-    (Join-Path ([Environment]::GetFolderPath('Desktop')) 'Podman Desk.lnk')
+    (Join-Path ([Environment]::GetFolderPath('Programs')) 'Tender.lnk'),
+    (Join-Path ([Environment]::GetFolderPath('Desktop')) 'Tender.lnk')
 )
 foreach ($t in $targets) {
     $l = $shell.CreateShortcut($t)

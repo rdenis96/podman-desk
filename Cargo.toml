@@ -1,5 +1,5 @@
 [package]
-name = "podman-desk"
+name = "tender"
 version = "0.1.0"
 edition = "2024"
 description = "A small native Windows front end for the podman command line"

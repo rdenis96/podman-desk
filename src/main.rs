@@ -23,7 +23,7 @@ fn accent(dark: bool) -> Color32 {
 #[derive(PartialEq, Eq, Hash, Clone, Copy)]
 enum Tab { Containers, Images, Volumes, Networks, Pods, Machines, System, Settings }
 
-/// Saved to %APPDATA%\PodmanDesk\settings.json on every change.
+/// Saved to %APPDATA%\Tender\settings.json on every change.
 #[derive(Clone)]
 struct Settings {
     check_updates: bool, dark: bool, refresh: u64, zoom: f32, podman: String }
@@ -34,12 +34,17 @@ impl Default for Settings {
 
 impl Settings {
     fn path() -> Option<std::path::PathBuf> {
+        std::env::var_os("APPDATA").map(|a| std::path::PathBuf::from(a).join("Tender").join("settings.json"))
+    }
+
+    /// Settings from before the app was renamed (it was called Podman Desk).
+    fn old_path() -> Option<std::path::PathBuf> {
         std::env::var_os("APPDATA").map(|a| std::path::PathBuf::from(a).join("PodmanDesk").join("settings.json"))
     }
 
     fn load() -> Self {
         let d = Self::default();
-        let v: Value = Self::path()
+        let v: Value = Self::path().filter(|p| p.exists()).or_else(Self::old_path)
             .and_then(|p| std::fs::read_to_string(p).ok())
             .and_then(|t| serde_json::from_str(&t).ok())
             .unwrap_or(Value::Null);
@@ -356,7 +361,7 @@ impl eframe::App for App {
             .resizable(false)
             .frame(egui::Frame::new().fill(side).inner_margin(egui::Margin::symmetric(12, 14)))
             .show(ui, |ui| {
-                ui.label(RichText::new("Podman Desk").size(20.0).strong().color(accent(dark)));
+                ui.label(RichText::new("Tender").size(20.0).strong().color(accent(dark)));
                 ui.add_space(14.0);
                 for (t, _, name) in TABS {
                     let label = if t == Tab::Containers && running > 0 { format!("{name}   {running}") } else { name.to_string() };
@@ -525,7 +530,7 @@ impl App {
         });
 
         section(ui, "About", |ui| {
-            ui.label(format!("Podman Desk {}", env!("CARGO_PKG_VERSION")));
+            ui.label(format!("Tender {}", env!("CARGO_PKG_VERSION")));
             ui.label(RichText::new("A small native front end for the podman command line.").weak().small());
             ui.add_space(4.0);
             if let Some(p) = Settings::path() { ui.label(RichText::new(format!("Settings file: {}", p.display())).weak().small()); }
@@ -686,10 +691,10 @@ impl App {
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("Podman Desk")
+            .with_title("Tender")
             .with_inner_size([1100.0, 700.0])
             .with_min_inner_size([760.0, 480.0]),
         ..Default::default()
     };
-    eframe::run_native("Podman Desk", options, Box::new(|cc| Ok(Box::new(App::new(cc)))))
+    eframe::run_native("Tender", options, Box::new(|cc| Ok(Box::new(App::new(cc)))))
 }

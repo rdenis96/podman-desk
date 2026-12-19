@@ -1,4 +1,4 @@
-# Podman Desk
+# Tender
 
 A small, fast, native Windows front end for the `podman` command line. No terminal needed.
 Built with Rust and egui: a single ~5 MB exe, about 75 MB of memory at idle, and it only polls while the window is focused.
@@ -20,19 +20,19 @@ Built with Rust and egui: a single ~5 MB exe, about 75 MB of memory at idle, and
 
 ## Install
 
-1. Download `podman-desk-windows.zip` from the Releases page and unzip it somewhere permanent.
+1. Download `tender-windows.zip` from the Releases page and unzip it somewhere permanent.
 2. Run `install.ps1` (right-click, Run with PowerShell) to add Start menu and Desktop shortcuts.
-   Or just run `podman-desk.exe`.
+   Or just run `tender.exe`.
 
 ## Build from source
 
 ```powershell
 winget install Rustlang.Rustup Microsoft.VisualStudio.2022.BuildTools
 cargo test
-cargo build --release   # target\release\podman-desk.exe
+cargo build --release   # target\release\tender.exe
 ```
 
-Settings are stored in `%APPDATA%\PodmanDesk\settings.json`.
+Settings are stored in `%APPDATA%\Tender\settings.json`.
 
 ## Releasing
 

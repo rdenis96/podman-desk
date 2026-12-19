@@ -140,7 +140,7 @@ pub fn check_update() -> Result<Update, String> {
         c.creation_flags(0x0800_0000);
     }
     let out = c
-        .args(["-sL", "-m", "10", "-H", "User-Agent: podman-desk", "https://api.github.com/repos/containers/podman/releases/latest"])
+        .args(["-sL", "-m", "10", "-H", "User-Agent: tender", "https://api.github.com/repos/containers/podman/releases/latest"])
         .output()
         .map_err(|e| format!("update check needs curl: {e}"))?;
     let v: Value = serde_json::from_slice(&out.stdout).map_err(|_| "could not reach GitHub to check for updates".to_string())?;
