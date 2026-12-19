@@ -282,7 +282,16 @@ pub fn json(args: &[&str]) -> Result<Value, String> {
 
 /// Interleaves the two streams by their `-t` timestamps (same offset on every line, so text order works).
 pub fn merge_logs(out: &str, err: &str) -> String {
-    let ts = |l: &&str| l.split(' ').next().unwrap_or("").to_string();
+    // nerdctl drops trailing zeros (".97Z" for ".970Z"), so the fraction is padded to 9 digits before comparing as text.
+    let ts = |l: &&str| {
+        let stamp = l.split(' ').next().unwrap_or("");
+        let Some((secs, after)) = stamp.split_at_checked(19) else { return stamp.to_string() };
+        let (frac, tail) = match after.strip_prefix('.') {
+            Some(f) => f.split_at(f.find(|c: char| !c.is_ascii_digit()).unwrap_or(f.len())),
+            None => ("", after),
+        };
+        format!("{secs}.{frac:0<9}{tail}")
+    };
     let mut lines: Vec<&str> = out.lines().chain(err.lines()).collect();
     lines.sort_by_key(ts); // stable: equal stamps keep stdout before stderr
     lines.join("\n")
@@ -760,6 +769,9 @@ mod tests {
         let e = "2026-12-19T10:00:02Z second-err";
         assert_eq!(merge_logs(o, e), "2026-12-19T10:00:01Z first\n2026-12-19T10:00:02Z second-err\n2026-12-19T10:00:03Z third");
         assert_eq!(merge_logs("", ""), "");
+        // nerdctl trims trailing zeros: .97 is .970, before .975; a stamp with no fraction is .000.
+        assert_eq!(merge_logs("2026-12-19T18:42:06.97Z a\n2026-12-19T18:42:07Z c", "2026-12-19T18:42:06.975Z b\n2026-12-19T18:42:06Z z"),
+            "2026-12-19T18:42:06Z z\n2026-12-19T18:42:06.97Z a\n2026-12-19T18:42:06.975Z b\n2026-12-19T18:42:07Z c");
     }
 
     #[test]
