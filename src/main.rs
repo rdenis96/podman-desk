@@ -104,8 +104,8 @@ enum Msg {
 enum Act {
     /// Command, and the summary shown in the footer when it succeeds (empty: the raw command).
     Exec(Vec<String>, String),
-    /// Question, command, and the footer summary on success.
-    Confirm(String, Vec<String>, String),
+    /// Question, command, the footer summary on success, and the verb on the confirm button ("Remove").
+    Confirm(String, Vec<String>, String, String),
     Logs(String),
     Inspect(String, Vec<String>),
     Shell(String),
@@ -150,7 +150,7 @@ struct App {
     status: Option<(bool, String, Instant)>,
     offline: Option<String>,
     viewer: Option<Viewer>,
-    confirm: Option<(String, Vec<String>, String)>,
+    confirm: Option<(String, Vec<String>, String, String)>,
     run: Option<RunForm>,
     machine: Option<(podman::NewMachine, String)>,
     ask: Option<(Ask, String)>,
@@ -401,7 +401,7 @@ impl App {
     fn apply(&mut self, ctx: &egui::Context, act: Act) {
         match act {
             Act::Exec(a, done) => self.exec(ctx, a, done),
-            Act::Confirm(m, a, done) => self.confirm = Some((m, a, done)),
+            Act::Confirm(m, a, done, verb) => self.confirm = Some((m, a, done, verb)),
             Act::Logs(id) => self.view(ctx, tf!("Logs · {id}", id = &id[..12.min(id.len())]), Some(id.clone()), vec!["logs".into(), id]),
             Act::Inspect(t, a) => self.view(ctx, tf!("Inspect · {name}", name = t), None, a),
             Act::Shell(id) => {
@@ -416,7 +416,7 @@ impl App {
             Act::NewMachine => self.machine = Some(new_machine_form()),
             Act::Run(image) => self.run = Some(RunForm { image, ..Default::default() }),
             // Empty args mark this confirm as "stop the distro" rather than a CLI command.
-            Act::StopWsl => self.confirm = Some((t("Stop the WSL distro the engine runs in? Every container in it stops; they start again with the distro.").into(), vec![], String::new())),
+            Act::StopWsl => self.confirm = Some((t("Stop the WSL distro the engine runs in? Every container in it stops; they start again with the distro.").into(), vec![], String::new(), t("Stop").into())),
         }
     }
 }
@@ -766,12 +766,12 @@ impl App {
         let mut exec: Option<(Vec<String>, String)> = None;
         let mut view: Option<(String, Option<String>, Vec<String>)> = None;
 
-        if let Some((msg, args, done)) = self.confirm.clone() {
+        if let Some((msg, args, done, verb)) = self.confirm.clone() {
             let mut open = true;
             egui::Window::new(t("Are you sure?")).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).open(&mut open).show(ctx, |ui| {
                 ui.label(msg);
                 ui.horizontal(|ui| {
-                    if action(ui, t("Yes, do it"), t("Confirm"), Tone::Danger) { exec = Some((args.clone(), done.clone())); self.confirm = None; }
+                    if action(ui, &verb, t("Confirm"), Tone::Danger) { exec = Some((args.clone(), done.clone())); self.confirm = None; }
                     if action(ui, t("Cancel"), t("Close without doing anything"), Tone::Neutral) { self.confirm = None; }
                 });
             });
