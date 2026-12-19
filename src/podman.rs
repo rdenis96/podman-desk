@@ -293,7 +293,7 @@ pub fn upgrade_cli() {
     }
     #[cfg(target_os = "macos")]
     {
-        let line = format!("export PATH={}:$PATH; brew upgrade {1} || echo '{0} was not installed with Homebrew. Update it the way you installed it: https://github.com/{2}/releases'", MAC_DIRS.join(":"), e.cli(), repo, 0 = e.label());
+        let line = format!("export PATH={dirs}:$PATH; brew upgrade {cli} || echo '{label} was not installed with Homebrew. Update it the way you installed it: https://github.com/{repo}/releases'", dirs = MAC_DIRS.join(":"), cli = e.cli(), label = e.label());
         let _ = mac_terminal(&line);
     }
     #[cfg(not(any(windows, target_os = "macos")))]
