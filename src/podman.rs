@@ -491,7 +491,10 @@ pub fn open_url(url: &str) {
     let ok = url.starts_with("https://github.com/") && !url.contains(|c: char| c.is_whitespace() || "&|^<>\"%".contains(c));
     if !ok { return; }
     #[cfg(windows)]
-    let _ = Command::new("cmd").args(["/c", "start", "", url]).spawn();
+    {
+        use std::os::windows::process::CommandExt;
+        let _ = Command::new("cmd").args(["/c", "start", "", url]).creation_flags(0x0800_0000).spawn(); // CREATE_NO_WINDOW
+    }
     #[cfg(target_os = "macos")]
     let _ = Command::new("open").arg(url).spawn();
     #[cfg(not(any(windows, target_os = "macos")))]
