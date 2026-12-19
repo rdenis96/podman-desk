@@ -781,3 +781,84 @@ mod tests {
         assert_eq!(st[0].block, (101_800_000, 1_253_000));
     }
 }
+
+/// The real backend driven against `examples/fake_engine.rs` (built by `cargo test`) answering from `tests/fixtures/<engine>.txt`.
+/// No engine needs to be installed or running; the CLI path is only set in memory, never in the user's settings.
+#[cfg(test)]
+mod fake_engine {
+    use super::*;
+
+    /// set_binary and set_engine are process-wide, so these tests take turns.
+    static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Points the backend at a copy of the fake named after `e`; returns the copy's call log.
+    fn use_fake(e: Engine) -> std::path::PathBuf {
+        // target/<profile>/examples/, found by walking up from the test binary (its own folder differs between Cargo versions).
+        let exe = format!("fake_engine{}", std::env::consts::EXE_SUFFIX);
+        let fake = std::env::current_exe().unwrap().ancestors().map(|d| d.join("examples").join(&exe)).find(|p| p.is_file())
+            .expect("examples/fake_engine not built: run plain `cargo test`, which builds examples");
+        let dir = std::env::temp_dir().join(format!("tender-fake-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let copy = dir.join(format!("{}{}", e.cli(), std::env::consts::EXE_SUFFIX));
+        std::fs::copy(&fake, &copy).unwrap();
+        let log = dir.join("calls.log");
+        let _ = std::fs::remove_file(&log);
+        set_binary(copy.to_str().unwrap());
+        set_engine(detect());
+        assert_eq!(engine(), e, "engine detected from the CLI's file name");
+        log
+    }
+
+    fn rows(args: &[&str]) -> Vec<Value> {
+        json(args).unwrap_or_else(|e| panic!("{args:?}: {e}")).as_array().cloned().unwrap_or_else(|| panic!("{args:?}: not a list"))
+    }
+
+    #[test]
+    fn docker_lists_reach_the_views_in_podman_shapes() {
+        let _t = TURN.lock().unwrap_or_else(|p| p.into_inner());
+        let log = use_fake(Engine::Docker);
+        assert!(query(&["--version"]).unwrap().starts_with("Docker version 29"));
+        let c = rows(&["ps", "-a", "--format", "json"]);
+        assert_eq!(c.len(), 2);
+        assert_eq!((first_name(&c[0]), s(&c[0], "State"), ports(&c[0]).as_str()), ("food-tracker-collector".into(), "running", "5432:5432"));
+        assert_eq!((s(&c[1], "State"), ports(&c[1]).as_str()), ("exited", "18090-18092:80-82, 53:53/udp"));
+        assert_eq!(rows(&["images", "--format", "json"]).len(), 2, "two tags of one image merge");
+        assert_eq!(s(&rows(&["volume", "ls", "--format", "json"])[0], "Name"), "pgdata");
+        let n = rows(&["network", "ls", "--format", "json"]);
+        assert_eq!(n[0]["subnets"][0]["subnet"], "172.17.0.0/16");
+        assert!(n[1].get("subnets").is_none());
+        assert!(rows(&["pod", "ps", "--format", "json"]).is_empty());
+        let st = parse_stats(&json(&["stats", "--no-stream", "--format", "json"]).unwrap());
+        assert!(c[0]["Id"].as_str().unwrap().starts_with(&st[0].id));
+        assert_eq!(json(&["info", "--format", "json"]).unwrap()["host"]["cpus"], 8);
+        assert_eq!(rows(&["system", "df", "--format", "json"])[0]["RawSize"], 479_000_000u64);
+        assert!(logs(s(&c[0], "Id")).unwrap().ends_with("listening on 5432"));
+        let gone = s(&c[1], "Id");
+        assert_eq!(run(&["rm", "-f", "-v", gone]).unwrap(), gone);
+        assert_eq!(run(&["rm", "-f", "-v", "missing"]).unwrap_err(), "Error response from daemon: No such container: missing");
+        let calls = std::fs::read_to_string(log).unwrap();
+        assert!(calls.contains(&format!("rm -f -v {gone}\n")), "{calls}");
+    }
+
+    #[test]
+    fn nerdctl_without_system_df_still_shows_the_page() {
+        let _t = TURN.lock().unwrap_or_else(|p| p.into_inner());
+        use_fake(Engine::Nerdctl);
+        let c = rows(&["ps", "-a", "--format", "json"]);
+        assert_eq!(s(&c[0], "State"), "running", "state read from Status when the State column is missing");
+        assert!(rows(&["volume", "ls", "--format", "json"]).is_empty());
+        assert_eq!(rows(&["network", "ls", "--format", "json"])[0]["subnets"][0]["subnet"], "10.4.0.0/24");
+        assert!(rows(&["system", "df", "--format", "json"]).is_empty());
+    }
+
+    #[test]
+    fn podman_json_is_read_as_is() {
+        let _t = TURN.lock().unwrap_or_else(|p| p.into_inner());
+        use_fake(Engine::Podman);
+        let c = rows(&["ps", "-a", "--format", "json"]);
+        assert_eq!(ports(&c[0]), "5432:5432, 9000-9002:80-82/udp");
+        assert_eq!(s(&rows(&["machine", "list", "--format", "json"])[0], "VMType"), "wsl");
+        assert_eq!(parse_stats(&json(&["stats", "--no-stream", "--format", "json"]).unwrap())[0].pids, 7);
+        assert!(json(&["info", "--format", "json"]).unwrap_err().contains("no fixture"), "unknown calls fail loudly");
+    }
+}

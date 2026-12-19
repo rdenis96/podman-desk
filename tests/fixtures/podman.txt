@@ -1,0 +1,17 @@
+# Canned podman output for examples/fake_engine.rs. Hand-written in Podman 5's --format json shapes; replace with captured output.
+> --version
+podman version 5.6.1
+> ps -a --format json
+[{"Id":"f00dfeedf00dfeedf00dfeedf00dfeedf00dfeedf00dfeedf00dfeedf00dfeed","Names":["db"],"Image":"docker.io/library/postgres:17","State":"running","Created":1797672833,"StartedAt":1797672840,"Ports":[{"host_ip":"","container_port":5432,"host_port":5432,"range":1,"protocol":"tcp"},{"host_ip":"","container_port":80,"host_port":9000,"range":3,"protocol":"udp"}],"Labels":null,"PodName":"","ExitCode":0}]
+> images --format json
+[{"Id":"aaa","Names":["docker.io/library/postgres:17"],"Size":479000000,"Created":1795000000}]
+> volume ls --format json
+[{"Name":"pgdata","Driver":"local","Mountpoint":"/var/lib/containers/storage/volumes/pgdata/_data"}]
+> network ls --format json
+[{"name":"podman","driver":"bridge","subnets":[{"subnet":"10.88.0.0/16"}]}]
+> pod ps --format json
+[]
+> machine list --format json
+[{"Name":"podman-machine-default","VMType":"wsl","Running":true}]
+> stats --no-stream --format json
+[{"id":"f00dfeedf00d","name":"db","cpu_percent":"2.00%","mem_usage":"20MB / 2GB","mem_percent":"1.00%","net_io":"1kB / 2kB","block_io":"0B / 0B","pids":"7"}]

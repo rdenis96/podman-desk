@@ -1,0 +1,14 @@
+# Canned nerdctl output for examples/fake_engine.rs. Hand-written in nerdctl's docker-compatible formats; replace with captured output.
+> --version
+nerdctl version 2.1.2
+> ps -a --no-trunc --format {{json .}}
+{"Command":"\"sleep 300\"","CreatedAt":"2026-12-19 11:00:00 +0000 UTC","ID":"0123456789ab0123456789ab0123456789ab0123456789ab0123456789ab0123","Image":"docker.io/library/alpine:latest","Labels":"","Names":"pinger","Ports":"","Status":"Up 5 minutes"}
+> images --no-trunc --format {{json .}}
+{"ID":"sha256:ccc","Repository":"alpine","Tag":"latest","Size":"8.8MB","CreatedAt":"2026-12-01 10:00:00 +0000 UTC"}
+> volume ls --format {{json .}}
+> network ls --format {{json .}}
+{"ID":"17f29b073143","Name":"bridge","Driver":"bridge","Labels":""}
+> network inspect bridge
+[{"Name":"bridge","IPAM":{"Config":[{"Subnet":"10.4.0.0/24"}]}}]
+!> system df --format {{json .}}
+unknown subcommand "df" for "system"
