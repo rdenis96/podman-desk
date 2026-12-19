@@ -836,8 +836,13 @@ mod fake_engine {
         assert_eq!(json(&["info", "--format", "json"]).unwrap()["host"]["cpus"], 24);
         assert_eq!(rows(&["system", "df", "--format", "json"])[0]["RawSize"], 1_738_000_000u64);
         assert!(logs(s(web, "Id")).unwrap().ends_with("Z hello\n2026-12-19T18:40:07.081496064Z oops"));
-        assert_eq!(run(&["rm", "-f", "-v", "missing"]).unwrap_err(), "Error response from daemon: No such container: missing");
-        assert!(std::fs::read_to_string(log).unwrap().contains("rm -f -v missing\n"));
+        // What the Remove buttons send: -v takes anonymous volumes along (checked live: named volumes stay).
+        let rm = |ids: &[&str]| { let a = crate::views::rm_args(&ids.iter().map(|i| i.to_string()).collect::<Vec<_>>()); run(&a.iter().map(String::as_str).collect::<Vec<_>>()) };
+        let (a, b) = ("e2a08522a7c16d5d3237b9e56ff1721ea60e8438336842aa4a25bfe60a76f59c", "f53c2f42cce1470e7f0044222e5a551ce91a9788672b5764729df9819d5a79b0");
+        assert_eq!(rm(&[a, b]).unwrap(), format!("{a}\n{b}"));
+        assert_eq!(rm(&["missing"]).unwrap_err(), "Error response from daemon: No such container: missing");
+        let calls = std::fs::read_to_string(log).unwrap();
+        assert!(calls.contains(&format!("rm -f -v {a} {b}\n")) && calls.contains("rm -f -v missing\n"), "{calls}");
     }
 
     #[test]
