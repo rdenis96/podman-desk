@@ -33,7 +33,8 @@ Built with Rust and egui: a single small executable (about 5 MB), roughly 75 MB 
 - One of these CLIs installed. With the engine set to Auto (the default), Tender uses the first of Podman, Docker and nerdctl that can reach its engine. It finds the CLI on your PATH (and, on macOS, in the Homebrew, official installer and Docker.app folders), or you can set its path in Settings.
   - **Podman**: Windows `winget install Podman.CLI`, macOS `brew install podman`. You also need a Podman machine (containers run inside a small VM on both systems): create one from the Machines tab, or run `podman machine init` once.
   - **Docker**: Windows `winget install Docker.DockerCLI`, macOS `brew install docker`, plus an engine to talk to: Docker Desktop, Colima, OrbStack or Rancher Desktop.
-  - **nerdctl**: see [containerd/nerdctl](https://github.com/containerd/nerdctl). For Finch, set the path to `finch` in Settings.
+  - **nerdctl**: Rancher Desktop in containerd mode (Windows and macOS), or see [containerd/nerdctl](https://github.com/containerd/nerdctl). For Finch, set the path to `finch` in Settings.
+  - **Inside WSL, no desktop app** (Windows): Docker Engine (`sudo apt install docker.io`), nerdctl or Podman installed in a WSL distro. With Auto, Tender finds a CLI in your default distro when nothing on Windows reaches an engine; for another distro set the path to a command such as `wsl -d Ubuntu docker`. WSL stops an idle distro and its containers, so Tender keeps that distro running once it starts it, also after Tender closes. The System page has **Stop WSL distro** to shut it down cleanly on demand.
 - No desktop app (Podman Desktop, Docker Desktop's window) is needed. Tender just runs CLI commands for you.
 
 ## Install

@@ -91,6 +91,7 @@ enum Msg {
     Done(Result<String, String>),
     Text(String, Result<String, String>),
     Engine(Engine),
+    WslStopped(Result<String, String>),
 }
 
 /// What a row asked for; applied after drawing so the data stays immutably borrowed while drawing.
@@ -101,6 +102,7 @@ enum Act {
     Inspect(String, Vec<String>),
     Shell(String),
     Run(String),
+    StopWsl,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -144,6 +146,8 @@ struct App {
     /// Auto detection is running; nothing is fetched until it answers.
     detecting: bool,
     update_checked: bool,
+    /// The user stopped the engine's WSL distro: nothing is fetched (that would boot it again) until they start it.
+    wsl_stopped: Option<String>,
 }
 
 fn new_machine_form() -> (podman::NewMachine, String) {
@@ -206,7 +210,7 @@ impl App {
             tab: Tab::Containers, data: HashMap::new(), filter: String::new(), tx, rx,
             last_fetch: Instant::now(), force: true, fetching: false, stats_fetching: false, last_stats: Instant::now(), stats: Stats::new(), hist: VecDeque::new(), busy: 0, status: None,
             offline: None, viewer: None, confirm: None, run: None, machine: None, ask: None,
-            path_edit: cfg.path.clone(), cfg, detecting: false, update_checked: false,
+            path_edit: cfg.path.clone(), cfg, detecting: false, update_checked: false, wsl_stopped: None,
         };
         app.pick_engine(&cc.egui_ctx);
         app
@@ -221,8 +225,9 @@ impl App {
         self.hist.clear();
         (self.offline, self.status, self.update) = (None, None, None);
         (self.force, self.fetching, self.stats_fetching) = (true, false, false);
+        self.wsl_stopped = None;
         match Engine::from_name(&self.cfg.engine) {
-            Some(e) => { podman::set_engine(e); self.detecting = false; self.check_update(ctx); }
+            Some(e) => { podman::set_engine(e); podman::keep_wsl_alive(); self.detecting = false; self.check_update(ctx); }
             None => {
                 self.detecting = true;
                 let (tx, ctx) = (self.tx.clone(), ctx.clone());
@@ -292,6 +297,15 @@ impl App {
         });
     }
 
+    fn stop_wsl(&mut self, ctx: &egui::Context) {
+        self.busy += 1;
+        let (tx, ctx) = (self.tx.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(Msg::WslStopped(podman::stop_wsl()));
+            ctx.request_repaint();
+        });
+    }
+
     fn view(&mut self, ctx: &egui::Context, title: String, logs_of: Option<String>, args: Vec<String>) {
         // Reloading the same window keeps its text, follow and search so refreshes do not flicker.
         self.viewer = Some(match self.viewer.take().filter(|v| v.title == title) {
@@ -336,8 +350,16 @@ impl App {
                     self.status = Some(match r { Ok(m) => (true, m), Err(e) => (false, e) });
                     self.force = true; // refresh right away
                 }
+                Msg::WslStopped(r) => {
+                    self.busy = self.busy.saturating_sub(1);
+                    match r {
+                        Ok(d) => { self.data.clear(); self.stats.clear(); self.offline = None; self.status = Some((true, format!("Stopped WSL distro {d}"))); self.wsl_stopped = Some(d); }
+                        Err(e) => self.status = Some((false, e)),
+                    }
+                }
                 Msg::Engine(e) => {
                     podman::set_engine(e);
+                    podman::keep_wsl_alive();
                     self.detecting = false;
                     self.force = true;
                     self.check_update(ctx);
@@ -367,6 +389,8 @@ impl App {
                 });
             }
             Act::Run(image) => self.run = Some(RunForm { image, ..Default::default() }),
+            // Empty args mark this confirm as "stop the distro" rather than a CLI command.
+            Act::StopWsl => self.confirm = Some(("Stop the WSL distro the engine runs in? Every container in it stops; they start again with the distro.".into(), vec![])),
         }
     }
 }
@@ -380,7 +404,7 @@ impl eframe::App for App {
         // Poll only the visible tab, and only while the window is focused: keeps CPU and RAM near zero.
         let focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
         let due = self.cfg.refresh > 0 && focused && self.last_fetch.elapsed() >= Duration::from_secs(self.cfg.refresh);
-        if self.tab != Tab::Settings && !self.detecting && !self.fetching && (self.force || due || !self.data.contains_key(&self.tab)) {
+        if self.tab != Tab::Settings && !self.detecting && self.wsl_stopped.is_none() && !self.fetching && (self.force || due || !self.data.contains_key(&self.tab)) {
             self.force = false;
             self.fetch(&ctx);
             // The footer totals live on every tab, but only Containers and System need them fresh.
@@ -475,6 +499,20 @@ impl eframe::App for App {
             if self.detecting && self.tab != Tab::Settings {
                 ui.horizontal(|ui| { ui.spinner(); ui.label("Looking for a container engine…"); });
                 return;
+            }
+            if let Some(d) = self.wsl_stopped.clone() {
+                egui::Frame::group(ui.style()).fill(AMBER.gamma_multiply(0.15)).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(format!("WSL distro {d} is stopped. Tender does not start it until you ask.")).color(AMBER));
+                        if action(ui, "Start distro", "Start it again, with its containers", Tone::Primary) {
+                            self.wsl_stopped = None;
+                            podman::keep_wsl_alive();
+                            self.force = true;
+                        }
+                    });
+                });
+                if self.tab != Tab::Settings { return; }
             }
             if let Some(e) = &self.offline {
                 // Two very different first-run problems: no CLI at all, or a CLI with no engine to talk to.
@@ -785,7 +823,9 @@ impl App {
             if !open { self.viewer = None; }
         }
 
-        if let Some(a) = exec { self.exec(ctx, a); }
+        if let Some(a) = exec {
+            if a.is_empty() { self.stop_wsl(ctx); } else { self.exec(ctx, a); }
+        }
         if let Some((t, l, a)) = view { self.view(ctx, t, l, a); }
     }
 }

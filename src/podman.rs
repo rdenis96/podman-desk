@@ -109,6 +109,58 @@ fn base(bin: String) -> Command {
 
 fn cmd() -> Command { base(bin()) }
 
+pub fn is_wsl() -> bool { wsl_words(&bin()).is_some() }
+
+/// The distro a WSL CLI runs in: its -d argument, else the default distro as it names itself.
+#[cfg(windows)]
+fn wsl_distro(w: &[&str]) -> Option<String> {
+    use std::os::windows::process::CommandExt;
+    if let Some(i) = w.iter().position(|a| *a == "-d" || *a == "--distribution") { return w.get(i + 1).map(|s| s.to_string()); }
+    let o = Command::new("wsl.exe").args(["--", "sh", "-c", "echo $WSL_DISTRO_NAME"]).creation_flags(0x0800_0000).output().ok()?;
+    let n = String::from_utf8_lossy(&o.stdout).trim().to_string();
+    (!n.is_empty()).then_some(n)
+}
+
+/// Stops the WSL distro behind the CLI. Engine services stop first, so containers shut down cleanly
+/// and keep their restart policy for the next start; then the distro, which also ends Tender's keep-alive.
+pub fn stop_wsl() -> Result<String, String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let b = bin();
+        let w = wsl_words(&b).ok_or("The engine does not run in WSL")?;
+        let d = wsl_distro(&w).ok_or("Could not tell which WSL distro the engine runs in")?;
+        let services = "systemctl stop docker.socket docker containerd podman.socket podman 2>/dev/null; true";
+        let _ = Command::new("wsl.exe").args(["-d", &d, "-u", "root", "--", "sh", "-c", services]).creation_flags(0x0800_0000).output();
+        let o = Command::new("wsl.exe").args(["--terminate", &d]).creation_flags(0x0800_0000).output().map_err(|e| format!("Cannot run wsl.exe: {e}"))?;
+        STARTED.lock().unwrap().clear(); // the next start brings the keep-alive back
+        // wsl.exe writes its own messages in UTF-16.
+        let text = String::from_utf8_lossy(&o.stdout).replace('\0', "").trim().to_string();
+        if o.status.success() { Ok(d) } else { Err(format!("Could not stop WSL distro {d}: {text}")) }
+    }
+    #[cfg(not(windows))]
+    { Err("WSL exists only on Windows".into()) }
+}
+
+/// A CLI inside WSL: WSL stops an idle distro, and its containers with it, so Tender starts a hidden keep-alive in it.
+/// Detached on purpose: closing Tender leaves the containers running. flock keeps it to one per distro across launches.
+static STARTED: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+pub fn keep_wsl_alive() {
+    #[cfg(windows)]
+    if let Some(w) = wsl_words(&bin()) {
+        let mut done = STARTED.lock().unwrap();
+        if *done == bin() { return; }
+        *done = bin();
+        use std::os::windows::process::CommandExt;
+        let distro: Vec<&str> = w[1..w.len() - 1].iter().copied().filter(|a| *a != "--").collect();
+        // Not `a && b || c`: a busy lock must end this one, not fall through to a second sleep.
+        let keep = "if command -v flock >/dev/null; then exec flock -n /tmp/tender-keepalive.lock sleep infinity; else exec sleep infinity; fi";
+        let _ = Command::new("wsl.exe").args(&distro).args(["--", "sh", "-c", keep]).creation_flags(0x0800_0000)
+            .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn();
+    }
+}
+
 fn works(e: Engine, args: &[&str]) -> bool {
     base(default_bin(e)).args(args).output().map(|o| o.status.success()).unwrap_or(false)
 }
