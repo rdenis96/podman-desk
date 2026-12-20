@@ -1,3 +1,5 @@
+# The `system df -v` block (text report, volume section only) is NOT captured: it is built from the format in Podman's
+# source (no JSON for `df -v` until the unreleased 5.9), so check it against a real 5.8 when one is at hand.
 # Captured from Podman 5.8.10 for Windows (podman-machine-default on WSL) on 2026-12-19. stdout only, as the app reads it.
 > --version
 podman version 5.8.10
@@ -569,6 +571,12 @@ podman version 5.8.10
     {"Type":"Containers","Total":4,"Active":3,"RawSize":73873,"RawReclaimable":24649,"TotalCount":4,"Size":"73.87kB","Reclaimable":"24.65kB (33%)"},
     {"Type":"Local Volumes","Total":1,"Active":1,"RawSize":0,"RawReclaimable":0,"TotalCount":1,"Size":"0B","Reclaimable":"0B (0%)"}
 ]
+> system df -v
+Local Volumes space usage:
+
+VOLUME NAME      LINKS       SIZE
+demo-tender-vol  1           1.05MB
+
 > logs --tail 500 -t eecfc8e35da77f00cb8f589d1c68f606a3e8632b5abb99ce88d8a6a9fea949b8
 2026-12-19T20:42:59.541959000+02:00 hello
 2026-12-19T20:42:59.542783000+02:00 oops

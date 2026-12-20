@@ -291,15 +291,17 @@ impl App {
         });
     }
 
-    fn fetch(&mut self, ctx: &egui::Context) {
+    /// `full`: the tab was just opened or Refresh was pressed, so volume sizes are read again; a timed poll keeps the ones it has.
+    fn fetch(&mut self, ctx: &egui::Context, full: bool) {
         self.fetching = true;
         self.last_fetch = Instant::now();
+        let prev = if full || self.tab != Tab::Volumes { None } else { self.data.get(&Tab::Volumes).cloned() };
         let (tab, tx, ctx) = (self.tab, self.tx.clone(), ctx.clone());
         std::thread::spawn(move || {
             let r = match tab {
                 Tab::Containers => podman::json(&["ps", "-a", "--format", "json"]),
                 Tab::Images => podman::json(&["images", "--format", "json"]),
-                Tab::Volumes => podman::json(&["volume", "ls", "--format", "json"]),
+                Tab::Volumes => podman::json(&["volume", "ls", "--format", "json"]).map(|rows| podman::volumes_with_usage(rows, prev.as_ref())),
                 Tab::Networks => podman::json(&["network", "ls", "--format", "json"]),
                 Tab::Pods => podman::json(&["pod", "ps", "--format", "json"]),
                 Tab::Machines => podman::json(&["machine", "list", "--format", "json"]),
@@ -479,8 +481,9 @@ impl eframe::App for App {
         let focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
         let due = self.cfg.refresh > 0 && focused && self.last_fetch.elapsed() >= Duration::from_secs(self.cfg.refresh);
         if self.tab != Tab::Settings && !self.detecting && self.wsl_stopped.is_none() && !self.fetching && (self.force || due || !self.data.contains_key(&self.tab)) {
+            let full = self.force || !self.data.contains_key(&self.tab);
             self.force = false;
-            self.fetch(&ctx);
+            self.fetch(&ctx, full);
             // The footer totals live on every tab, but only Containers and System need them fresh.
             let hot = matches!(self.tab, Tab::Containers | Tab::System);
             if !self.stats_fetching && (hot || self.last_stats.elapsed() >= Duration::from_secs(15)) { self.fetch_stats(&ctx); }

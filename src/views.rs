@@ -434,7 +434,13 @@ pub fn volumes(ui: &mut egui::Ui, rows: &[Value], f: &str, act: &mut Option<Act>
     if no_match(ui, f, hits.len()) { return; }
     for v in hits {
         let name = s(v, "Name").to_string();
-        row(ui, None, &name, &format!("{}  ·  {}", s(v, "Driver"), s(v, "Mountpoint")), |ui| {
+        let place = format!("{}  ·  {}", s(v, "Driver"), s(v, "Mountpoint"));
+        // Sizes come from one `system df -v`; without them (it failed, or has no row for this volume) only the place is shown.
+        let sub = match (v["UsedSize"].as_u64(), v["UsedBy"].as_u64()) {
+            (Some(size), Some(n)) => tf!("{size}  ·  used by {n}  ·  {place}", size = human_size(size), n = n, place = place),
+            _ => place,
+        };
+        row(ui, None, &name, &sub, |ui| {
             if danger(ui, t("Remove"), t("Remove volume")) { *act = Some(Act::Confirm(tf!("Remove volume {name}? Its data is lost.", name = name), vec!["volume".into(), "rm".into(), name.clone()], tf!("Removed volume {name}", name = name), t("Remove").into())); }
         });
     }
