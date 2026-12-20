@@ -430,7 +430,7 @@ pub fn logs(id: &str) -> Result<String, String> {
 pub fn open_shell(id: &str) -> Result<(), String> {
     run(&["exec", id, "sh", "-c", "true"]).map_err(|e| tf!("Cannot open a shell: {error}", error = e))?;
     #[cfg(target_os = "macos")]
-    { mac_terminal(&shell_line(&bin(), &conn_args(engine(), &CONN.read().unwrap()), id)) }
+    { mac_terminal(&shell_line(&bin(), &conn_args(engine(), &conn_name()), id)) }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
