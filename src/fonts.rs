@@ -16,8 +16,11 @@ fn load(path: &std::path::Path, index: u32) -> Option<FontData> {
     Some(data)
 }
 
+/// Font files to try, in order, with the face index inside each file.
+type Files = Vec<(std::path::PathBuf, u32)>;
+
 /// (regular, semibold) candidates of the platform.
-fn candidates() -> (Vec<(std::path::PathBuf, u32)>, Vec<(std::path::PathBuf, u32)>) {
+fn candidates() -> (Files, Files) {
     if cfg!(windows) {
         let dir = std::path::PathBuf::from(std::env::var_os("WINDIR").unwrap_or_else(|| "C:\\Windows".into())).join("Fonts");
         (vec![(dir.join("segoeui.ttf"), 0)], vec![(dir.join("seguisb.ttf"), 0)])
@@ -32,7 +35,7 @@ fn candidates() -> (Vec<(std::path::PathBuf, u32)>, Vec<(std::path::PathBuf, u32
 pub fn install(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
     let (regular, semibold) = candidates();
-    let pick = |list: Vec<(std::path::PathBuf, u32)>| list.into_iter().find_map(|(p, i)| load(&p, i));
+    let pick = |list: Files| list.into_iter().find_map(|(p, i)| load(&p, i));
     if let Some(d) = pick(regular) {
         fonts.font_data.insert("os-ui".into(), Arc::new(d));
         fonts.families.get_mut(&FontFamily::Proportional).unwrap().insert(0, "os-ui".into());
