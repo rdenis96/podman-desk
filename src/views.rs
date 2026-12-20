@@ -244,6 +244,16 @@ fn shown<'a>(rows: &'a [Value], f: &'a str, text: impl Fn(&Value) -> String + 'a
 
 fn strings(v: &[String]) -> impl Iterator<Item = String> + '_ { v.iter().cloned() }
 
+/// Why `new` cannot be `old`'s replacement name, by the Docker/Podman rule `^[a-zA-Z0-9][a-zA-Z0-9_.-]*$`; None: go ahead.
+pub fn rename_problem(old: &str, new: &str) -> Option<&'static str> {
+    let new = new.trim();
+    let mut ch = new.chars();
+    if new.is_empty() { Some(t("Enter a name")) }
+    else if !ch.next().is_some_and(|c| c.is_ascii_alphanumeric()) || !ch.all(|c| c.is_ascii_alphanumeric() || "_.-".contains(c)) { Some(t("Use letters, digits, _ . - and start with a letter or digit")) }
+    else if new == old { Some(t("That is already its name")) }
+    else { None }
+}
+
 /// `rm -f -v`: anonymous volumes go with their container, since nothing else could find them by name later. Named volumes are kept.
 pub fn rm_args(ids: &[String]) -> Vec<String> { ["rm", "-f", "-v"].map(String::from).into_iter().chain(strings(ids)).collect() }
 
@@ -337,6 +347,7 @@ fn container_row(ui: &mut egui::Ui, c: &Value, stats: &Stats, act: &mut Option<A
     let metrics = if state == "running" { stat_of(stats, &id).map(container_metrics).unwrap_or_default() } else { vec![] };
     row_m(ui, Some(state_color(c)), &name, &sub, &links, &metrics, |ui| {
         if danger(ui, t("Remove"), t("Remove container")) { *act = Some(Act::Confirm(tf!("Remove container {name}? Its anonymous volumes go too; named volumes stay.", name = name), rm_args(std::slice::from_ref(&id)), tf!("Removed {name}", name = name), t("Remove").into())); }
+        if btn(ui, t("Rename"), t("Rename container")) { *act = Some(Act::Rename(id.clone(), name.clone())); }
         if btn(ui, t("Info"), t("Inspect")) { *act = Some(Act::Inspect(name.clone(), vec!["inspect".into(), id.clone()])); }
         if btn(ui, t("Logs"), t("Show logs")) { *act = Some(Act::Logs(id.clone())); }
         if state == "running" {
@@ -590,6 +601,14 @@ mod tests {
         let count = |p: StateFilter| rows.iter().filter(|r| p.matches(r)).count();
         assert_eq!([StateFilter::All, StateFilter::Running, StateFilter::Stopped, StateFilter::Failed].map(count), [7, 1, 5, 1]);
         assert_eq!(StateFilter::of(&rows[4]), StateFilter::Failed);
+    }
+
+    #[test]
+    fn rename_names_follow_the_engine_rule() {
+        for ok in ["web", "a", "My_db-1.x", "9lives"] { assert_eq!(rename_problem("old", ok), None, "{ok}"); }
+        assert_eq!(rename_problem("old", " web "), None);
+        for bad in ["", "   ", "-web", ".web", "_web", "we b", "web/1", "wéb", "web:1"] { assert!(rename_problem("old", bad).is_some(), "{bad:?}"); }
+        assert!(rename_problem("web", "web").is_some() && rename_problem("web", " web ").is_some());
     }
 
     #[test]

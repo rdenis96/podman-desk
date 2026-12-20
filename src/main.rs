@@ -109,6 +109,8 @@ enum Act {
     Logs(String),
     Inspect(String, Vec<String>),
     Shell(String),
+    /// Container id and its current name: opens the rename window.
+    Rename(String, String),
     Run(String),
     StopWsl,
     /// Open the one-field dialog of the Images / Volumes / Networks tab's create button.
@@ -118,6 +120,9 @@ enum Act {
 
 #[derive(Clone, Copy, PartialEq)]
 enum Ask { Pull, Volume, Network }
+
+struct RenameForm { id: String, old: String, text: String, /// Rename was pressed once: from then on the problem, if any, is shown.
+    tried: bool }
 
 struct Viewer { title: String, text: String, logs_of: Option<String>, follow: bool, find: String, last: Instant, loading: bool }
 
@@ -151,6 +156,7 @@ struct App {
     offline: Option<String>,
     viewer: Option<Viewer>,
     confirm: Option<(String, Vec<String>, String, String)>,
+    rename: Option<RenameForm>,
     run: Option<RunForm>,
     machine: Option<(podman::NewMachine, String)>,
     ask: Option<(Ask, String)>,
@@ -225,7 +231,7 @@ impl App {
             update: None,
             tab: Tab::Containers, data: HashMap::new(), filter: String::new(), state_filter: StateFilter::default(), tx, rx,
             last_fetch: Instant::now(), force: true, fetching: false, stats_fetching: false, last_stats: Instant::now(), stats: Stats::new(), hist: VecDeque::new(), busy: 0, status: None,
-            offline: None, viewer: None, confirm: None, run: None, machine: None, ask: None,
+            offline: None, viewer: None, confirm: None, rename: None, run: None, machine: None, ask: None,
             path_edit: cfg.path.clone(), cfg, detecting: false, update_checked: false, wsl_stopped: None, upgrading: None,
         };
         app.pick_engine(&cc.egui_ctx);
@@ -412,6 +418,7 @@ impl App {
                     ctx.request_repaint();
                 });
             }
+            Act::Rename(id, old) => self.rename = Some(RenameForm { id, text: old.clone(), old, tried: false }),
             Act::Ask(kind) => self.ask = Some((kind, String::new())),
             Act::NewMachine => self.machine = Some(new_machine_form()),
             Act::Run(image) => self.run = Some(RunForm { image, ..Default::default() }),
@@ -776,6 +783,28 @@ impl App {
                 });
             });
             if !open { self.confirm = None; }
+        }
+
+        if let Some(f) = self.rename.as_mut() {
+            let (mut open, mut go, mut cancel) = (true, false, false);
+            egui::Window::new(t("Rename container")).id(egui::Id::unique("rename")).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).open(&mut open).show(ctx, |ui| {
+                ui.add(egui::TextEdit::singleline(&mut f.text).desired_width(320.0)).request_focus();
+                if f.tried && let Some(p) = rename_problem(&f.old, &f.text) { ui.label(RichText::new(p).color(RED)); }
+                ui.horizontal(|ui| {
+                    go = action(ui, t("Rename"), t("Rename the container"), Tone::Primary) || ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    if action(ui, t("Cancel"), t("Close without doing anything"), Tone::Neutral) { cancel = true; }
+                });
+            });
+            if cancel { open = false; }
+            if go {
+                f.tried = true;
+                if rename_problem(&f.old, &f.text).is_none() {
+                    let new = f.text.trim().to_string();
+                    exec = Some((vec!["rename".into(), f.id.clone(), new.clone()], tf!("Renamed {old} to {new}", old = f.old, new = new)));
+                    open = false;
+                }
+            }
+            if !open { self.rename = None; }
         }
 
         if let Some((kind, text)) = self.ask.as_mut() {
