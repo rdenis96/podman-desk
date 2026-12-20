@@ -152,6 +152,19 @@ pub fn action(ui: &mut egui::Ui, text: &str, tip: &str, tone: Tone) -> bool {
     .inner
 }
 
+/// The ⋯ button: the actions a row uses less often, or that destroy something.
+fn more(ui: &mut egui::Ui, items: impl FnOnce(&mut egui::Ui)) {
+    ui.menu_button("⋯", items).response.on_hover_text(t("More actions"));
+}
+
+/// One entry of a ⋯ menu; closes the menu when picked. Danger entries are red.
+fn item(ui: &mut egui::Ui, text: &str, danger: bool) -> bool {
+    let label = RichText::new(text);
+    let picked = ui.button(if danger { label.color(RED) } else { label }).clicked();
+    if picked { ui.close(); }
+    picked
+}
+
 fn btn(ui: &mut egui::Ui, text: &str, tip: &str) -> bool { action(ui, text, tip, Tone::Neutral) }
 fn danger(ui: &mut egui::Ui, text: &str, tip: &str) -> bool { action(ui, text, tip, Tone::Danger) }
 fn primary(ui: &mut egui::Ui, text: &str, tip: &str) -> bool { action(ui, text, tip, Tone::Primary) }
@@ -315,9 +328,11 @@ fn group(ui: &mut egui::Ui, key: &str, name: &str, members: &[&Value], stats: &S
                 dot(ui, color);
                 titles(ui, name, &sub, &[], &sum_metrics(&members.iter().filter_map(|c| stat_of(stats, s(c, "Id"))).collect::<Vec<_>>()));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if danger(ui, t("Remove all"), t("Remove every container in this group")) {
-                        *act = Some(Act::Confirm(tf!("Remove all {n} containers in {name}? Their anonymous volumes go too; named volumes stay.", n = ids.len(), name = name), rm_args(&ids), tf!("Removed {n} containers", n = ids.len()), t("Remove").into()));
-                    }
+                    more(ui, |ui| {
+                        if item(ui, t("Remove all"), true) {
+                            *act = Some(Act::Confirm(tf!("Remove all {n} containers in {name}? Their anonymous volumes go too; named volumes stay.", n = ids.len(), name = name), rm_args(&ids), tf!("Removed {n} containers", n = ids.len()), t("Remove").into()));
+                        }
+                    });
                     if running > 0 && btn(ui, t("Stop all"), t("Stop the running containers")) {
                         *act = Some(Act::Exec(["stop"].map(String::from).into_iter().chain(strings(&ids)).collect(), tf!("Stopped {n} containers", n = running)));
                     }
@@ -346,13 +361,15 @@ fn container_row(ui: &mut egui::Ui, c: &Value, stats: &Stats, act: &mut Option<A
     };
     let metrics = if state == "running" { stat_of(stats, &id).map(container_metrics).unwrap_or_default() } else { vec![] };
     row_m(ui, Some(state_color(c)), &name, &sub, &links, &metrics, |ui| {
-        if danger(ui, t("Remove"), t("Remove container")) { *act = Some(Act::Confirm(tf!("Remove container {name}? Its anonymous volumes go too; named volumes stay.", name = name), rm_args(std::slice::from_ref(&id)), tf!("Removed {name}", name = name), t("Remove").into())); }
-        if btn(ui, t("Rename"), t("Rename container")) { *act = Some(Act::Rename(id.clone(), name.clone())); }
-        if btn(ui, t("Info"), t("Inspect")) { *act = Some(Act::Inspect(name.clone(), vec!["inspect".into(), id.clone()])); }
+        more(ui, |ui| {
+            if state == "running" && item(ui, t("Restart"), false) { *act = Some(Act::Exec(vec!["restart".into(), id.clone()], tf!("Restarted {name}", name = name))); }
+            if item(ui, t("Info"), false) { *act = Some(Act::Inspect(name.clone(), vec!["inspect".into(), id.clone()])); }
+            if item(ui, t("Rename"), false) { *act = Some(Act::Rename(id.clone(), name.clone())); }
+            if item(ui, t("Remove"), true) { *act = Some(Act::Confirm(tf!("Remove container {name}? Its anonymous volumes go too; named volumes stay.", name = name), rm_args(std::slice::from_ref(&id)), tf!("Removed {name}", name = name), t("Remove").into())); }
+        });
         if btn(ui, t("Logs"), t("Show logs")) { *act = Some(Act::Logs(id.clone())); }
         if state == "running" {
             if btn(ui, t("Shell"), t("Open a shell in this container")) { *act = Some(Act::Shell(id.clone())); }
-            if btn(ui, t("Restart"), t("Restart")) { *act = Some(Act::Exec(vec!["restart".into(), id.clone()], tf!("Restarted {name}", name = name))); }
             if btn(ui, t("Stop"), t("Stop")) { *act = Some(Act::Exec(vec!["stop".into(), id.clone()], tf!("Stopped {name}", name = name))); }
         } else if primary(ui, t("Start"), t("Start")) { *act = Some(Act::Exec(vec!["start".into(), id.clone()], tf!("Started {name}", name = name))); }
     });
