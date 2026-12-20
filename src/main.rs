@@ -2,6 +2,7 @@
 mod docker;
 mod i18n;
 mod podman;
+mod tray;
 mod views;
 
 use eframe::egui::{self, Color32, RichText};
@@ -220,10 +221,21 @@ struct App {
     settling: HashSet<String>,
     /// Keys whose command finished; they stop being hidden when the next list arrives (a failed remove shows again then).
     released: HashSet<String>,
+    /// None when the platform has no tray: closing the window then quits.
+    tray: Option<tray::Tray>,
+    tray_rx: Receiver<tray::Cmd>,
+    tray_tip: String,
+    /// Quit was chosen in the tray menu: the close that follows must not hide the window again.
+    quitting: bool,
 }
 
 fn new_machine_form() -> (podman::NewMachine, String) {
     (podman::NewMachine { name: String::new(), cpus: 2, mem_mb: 2048, disk_gb: 50, rootful: false, start: false }, String::new())
+}
+
+/// Ids of the running containers in a Containers list.
+fn running_ids(list: Option<&Value>) -> Vec<String> {
+    list.and_then(Value::as_array).into_iter().flatten().filter(|c| s(c, "State") == "running").map(|c| s(c, "Id").to_string()).collect()
 }
 
 fn rgb(r: u8, g: u8, b: u8) -> Color32 { Color32::from_rgb(r, g, b) }
@@ -280,12 +292,14 @@ impl App {
         apply_theme(&cc.egui_ctx, cfg.theme);
         cc.egui_ctx.set_zoom_factor(cfg.zoom);
         let (tx, rx) = channel();
+        let (tray_tx, tray_rx) = channel();
+        let tray = tray::Tray::new(&cc.egui_ctx, tray_tx);
         let mut app = Self {
             update: None,
             tab: Tab::Containers, data: HashMap::new(), filter: String::new(), state_filter: StateFilter::default(), tx, rx,
             last_fetch: Instant::now(), force: true, fetching: false, stats_fetching: false, last_stats: Instant::now(), stats: Stats::new(), hist: VecDeque::new(), busy: 0, status: None,
             offline: None, viewer: None, confirm: None, rename: None, run: None, machine: None, ask: None,
-            path_edit: cfg.path.clone(), cfg, detecting: false, update_checked: false, wsl_stopped: None, upgrading: None, conns: None, selected: HashSet::new(), generation: 0, pending: vec![], settling: HashSet::new(), released: HashSet::new(),
+            path_edit: cfg.path.clone(), cfg, detecting: false, update_checked: false, wsl_stopped: None, upgrading: None, conns: None, selected: HashSet::new(), generation: 0, pending: vec![], settling: HashSet::new(), released: HashSet::new(), tray, tray_rx, tray_tip: String::new(), quitting: false,
         };
         app.pick_engine(&cc.egui_ctx);
         app
@@ -567,6 +581,30 @@ impl eframe::App for App {
     /// Runs before every `ui`, and alone while the window is hidden (see the tray): so replies and Undo timers keep going.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain(ctx);
+        // The close button hides the window to the tray; only Quit (or no tray at all) ends the app.
+        if self.tray.is_some() && !self.quitting && ctx.input(|i| i.viewport().close_requested()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        }
+        while let Ok(c) = self.tray_rx.try_recv() {
+            match c {
+                tray::Cmd::Open => for cmd in [egui::ViewportCommand::Visible(true), egui::ViewportCommand::Minimized(false), egui::ViewportCommand::Focus] { ctx.send_viewport_cmd(cmd); },
+                tray::Cmd::StopAll => {
+                    let running = running_ids(self.data.get(&Tab::Containers));
+                    if !running.is_empty() {
+                        let n = running.len();
+                        self.exec(ctx, ["stop".to_string()].into_iter().chain(running).collect(), tf!("Stopped {n} containers", n = n));
+                    }
+                }
+                // on_exit runs the pending removes.
+                tray::Cmd::Quit => { self.quitting = true; ctx.send_viewport_cmd(egui::ViewportCommand::Close); ctx.request_repaint(); }
+            }
+        }
+        if let Some(tray) = &self.tray {
+            let total = self.data.get(&Tab::Containers).and_then(Value::as_array).map_or(0, Vec::len);
+            let tip = tf!("Tender · {running} of {total} running", running = running_ids(self.data.get(&Tab::Containers)).len(), total = total);
+            if tip != self.tray_tip { tray.set_tooltip(&tip); self.tray_tip = tip; }
+        }
         let now = Instant::now();
         let (due, wait): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pending).into_iter().partition(|p| p.due <= now);
         self.pending = wait;
