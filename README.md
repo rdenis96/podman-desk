@@ -10,13 +10,23 @@ Built with Rust and egui: a single small executable (about 5 MB), roughly 75 MB 
 
 ## Features
 
-- **Containers**: start, stop, restart, remove, logs (follow and search), shell (bash or sh), inspect, run from an image. Compose projects and pods are grouped and expandable.
+- **Containers**: start, stop, restart, rename, remove, logs (follow and search, with a match count), shell (bash or sh), inspect, run from an image. Compose projects and pods are grouped and expandable, and the groups you collapse stay collapsed.
+  - Exit codes on stopped containers, in red only for real failures (not 0, or 137/143 from a stop).
+  - **All / Running / Stopped / Failed** filters with counts. The search also matches published ports.
+  - Published TCP ports open `http://localhost:<port>` in your browser.
+  - **Bulk select**: tick several containers, then Start, Stop or Remove them together.
+  - Start/Stop, Shell and Logs stay on the row; Restart, Info, Rename and Remove sit in its **…** menu.
+- **Remove with Undo**: removing a container, image, volume or network hides it at once and offers **Undo** for 6 seconds, then removes it for real. Removing a container also removes its anonymous volumes; named volumes stay. Prune buttons still ask first.
 - **Live resource use**: CPU, memory, PIDs, network and disk I/O per container, per group, and as totals in the footer.
-- **Images, volumes, networks, pods**: list, create, pull, remove, inspect.
+- **Images, volumes, networks, pods**: list, create, pull, remove, inspect. Volumes show their size and how many containers use them.
 - **Machines** (Podman): start, stop, create, delete. Pods and Machines show only with Podman.
 - **System**: engine and VM details, CPU and memory meters with history, disk usage, clean-up buttons.
+- **Connections**: pick a Docker context or Podman connection in Settings. Tender then sends every command there, without changing your terminal's default.
+- **Tray icon** (Windows and macOS): the close button hides Tender to the tray. The tray menu opens it again, stops every running container, or quits. Its tooltip shows how many containers are running.
+- **Start at sign-in**: an optional Settings switch, off by default.
+- **Keyboard**: Ctrl+F (⌘F on macOS) jumps to the search, and Esc closes the window on top or clears the selection.
 - **CLI update check** on launch (can be turned off in Settings).
-- Dark and light themes, interface size, refresh interval, engine choice (Auto, Podman, Docker, nerdctl), custom CLI path.
+- System, dark and light themes (System follows the OS), interface size, refresh interval, engine choice (Auto, Podman, Docker, nerdctl), custom CLI path.
 
 <details>
 <summary>More screenshots</summary>
@@ -64,7 +74,9 @@ cargo build --release   # target/release/tender  (tender.exe on Windows)
 
 `cargo test` needs no container engine: it builds `examples/fake_engine.rs`, a stand-in CLI that answers from `tests/fixtures/<engine>.txt`, and drives the real backend against it. To cover a new command, add its `> <args>` block to the fixture.
 
-Settings are stored in `%APPDATA%\Tender\settings.json` on Windows and `~/Library/Application Support/Tender/settings.json` on macOS.
+Settings are stored in `%APPDATA%\Tender\settings.json` on Windows and `~/Library/Application Support/Tender/settings.json` on macOS. Window size and position and collapsed groups are kept next to them, in `%APPDATA%\Tender\data\app.ron` and `~/Library/Application Support/Tender/app.ron`.
+
+Start at sign-in adds a `Tender` value under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` on Windows, and `~/Library/LaunchAgents/com.tender.app.plist` on macOS. Turning the switch off removes it.
 
 ## Contributing
 
