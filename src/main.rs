@@ -1,13 +1,16 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod docker;
+mod fonts;
 mod i18n;
 mod login;
 mod podman;
+mod theme;
 mod tray;
 mod views;
 
 use eframe::egui::{self, Color32, RichText};
 use podman::{engine, human_size, s, Engine, Stat};
+use theme::apply_theme;
 use views::*;
 use crate::i18n::{t, tf};
 use serde_json::Value;
@@ -246,55 +249,12 @@ fn running_ids(list: Option<&Value>) -> Vec<String> {
 
 fn rgb(r: u8, g: u8, b: u8) -> Color32 { Color32::from_rgb(r, g, b) }
 
-/// System follows the OS and eframe keeps it current (winit's ThemeChanged event). Both the dark and the light
-/// style get the custom look, so a switch at runtime needs nothing more.
-fn apply_theme(ctx: &egui::Context, pref: egui::ThemePreference) {
-    ctx.set_theme(pref);
-    ctx.all_styles_mut(|st| {
-        let dark = st.visuals.dark_mode;
-        st.spacing.item_spacing = egui::vec2(8.0, 8.0);
-        st.spacing.button_padding = egui::vec2(11.0, 4.0);
-        let acc = accent(dark);
-        let v = &mut st.visuals;
-        // Palette: layered slates in dark, soft greys in light; buttons are outlined, fill only on hover.
-        let (panel, window, input, text, weak, border, hover, press) = if dark {
-            (rgb(23, 25, 33), rgb(30, 33, 44), rgb(17, 19, 26), rgb(228, 231, 240), rgb(146, 152, 170), rgb(52, 56, 72), rgb(44, 48, 63), rgb(56, 61, 80))
-        } else {
-            (rgb(245, 246, 250), Color32::WHITE, Color32::WHITE, rgb(30, 33, 46), rgb(108, 114, 132), rgb(214, 218, 230), rgb(233, 236, 245), rgb(222, 226, 239))
-        };
-        v.panel_fill = panel;
-        v.window_fill = window;
-        v.extreme_bg_color = input;
-        v.faint_bg_color = hover;
-        v.window_stroke = egui::Stroke::new(1.0, border);
-        v.window_corner_radius = egui::CornerRadius::same(14);
-        v.window_shadow = egui::Shadow { offset: [0, 8], blur: 28, spread: 0, color: Color32::from_black_alpha(if dark { 120 } else { 40 }) };
-        v.selection.bg_fill = acc.gamma_multiply(if dark { 0.32 } else { 0.18 });
-        v.selection.stroke = egui::Stroke::new(1.0, acc);
-        v.hyperlink_color = acc;
-        let r = egui::CornerRadius::same(8);
-        let w = &mut v.widgets;
-        w.noninteractive.bg_stroke = egui::Stroke::new(1.0, border);
-        w.noninteractive.fg_stroke = egui::Stroke::new(1.0, text);
-        for (s, fill) in [(&mut w.inactive, Color32::TRANSPARENT), (&mut w.hovered, hover), (&mut w.active, press)] {
-            s.weak_bg_fill = fill;
-            s.bg_fill = fill;
-            s.bg_stroke = egui::Stroke::new(1.0, border);
-            s.fg_stroke = egui::Stroke::new(1.0, text);
-            s.corner_radius = r;
-            s.expansion = 0.0;
-        }
-        w.noninteractive.corner_radius = r;
-        w.hovered.bg_stroke = egui::Stroke::new(1.0, weak);
-        w.active.bg_stroke = egui::Stroke::new(1.0, acc);
-        v.override_text_color = None;
-    });
-}
 
 impl App {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let cfg = Settings::load();
         i18n::set(&cfg.lang);
+        fonts::install(&cc.egui_ctx);
         apply_theme(&cc.egui_ctx, cfg.theme);
         cc.egui_ctx.set_zoom_factor(cfg.zoom);
         let (tx, rx) = channel();
