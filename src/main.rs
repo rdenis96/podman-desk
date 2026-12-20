@@ -404,6 +404,25 @@ impl App {
         }
     }
 
+    /// Ctrl/⌘+F and Esc. Runs before anything is drawn and consumes the keys, so a text field never sees them.
+    fn keys(&mut self, ctx: &egui::Context) {
+        let top = ctx.top_layer_id().map(|l| l.id);
+        let is = |k: &str| top == Some(egui::Id::unique(k));
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F)) {
+            // The log window's box only when that window is the one on top; otherwise the list filter.
+            ctx.memory_mut(|m| m.request_focus(egui::Id::unique(if self.viewer.is_some() && is("viewer") { "viewer-find" } else { "filter" })));
+        }
+        // Esc closes the window on top, one per press.
+        if top.is_some() && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+            if is("confirm") { self.confirm = None; }
+            else if is("rename") { self.rename = None; }
+            else if is("run") { self.run = None; }
+            else if is("new-machine") { self.machine = None; }
+            else if is("ask-pull") || is("ask-volume") || is("ask-network") { self.ask = None; }
+            else if is("viewer") { self.viewer = None; }
+        }
+    }
+
     fn apply(&mut self, ctx: &egui::Context, act: Act) {
         match act {
             Act::Exec(a, done) => self.exec(ctx, a, done),
@@ -432,6 +451,7 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.drain(&ctx);
+        self.keys(&ctx);
         // Successes fade; errors stay (they have a Details button). The 1 s repaint below makes this happen while idle. "Updating…" lasts as long as the update.
         if self.upgrading.is_none() && self.status.as_ref().is_some_and(|(ok, _, at)| *ok && at.elapsed() >= Duration::from_secs(6)) { self.status = None; }
         let is_podman = engine() == Engine::Podman;
@@ -604,7 +624,7 @@ impl eframe::App for App {
                     }
                     if action(ui, t("Refresh"), t("Reload this list now"), Tone::Neutral) { self.force = true; }
                     if matches!(self.tab, Tab::Containers | Tab::Images | Tab::Volumes | Tab::Networks | Tab::Pods) {
-                        ui.add(egui::TextEdit::singleline(&mut self.filter).hint_text(t("Filter…")).desired_width(180.0).margin(egui::Margin::symmetric(8, 5)));
+                        ui.add(egui::TextEdit::singleline(&mut self.filter).id(egui::Id::unique("filter")).hint_text(t("Filter…")).desired_width(180.0).margin(egui::Margin::symmetric(8, 5)));
                     }
                 });
             });
@@ -907,7 +927,7 @@ impl App {
                         ui.checkbox(&mut v.follow, t("Follow"));
                     }
                     if action(ui, t("Copy"), t("Copy to the clipboard"), Tone::Neutral) { ui.ctx().copy_text(v.text.clone()); }
-                    ui.add(egui::TextEdit::singleline(&mut v.find).hint_text(t("Search…")).desired_width(180.0).margin(egui::Margin::symmetric(8, 5)));
+                    ui.add(egui::TextEdit::singleline(&mut v.find).id(egui::Id::unique("viewer-find")).hint_text(t("Search…")).desired_width(180.0).margin(egui::Margin::symmetric(8, 5)));
                     let needle = v.find.to_lowercase();
                     if !needle.is_empty() { ui.label(RichText::new(match_label(v.text.lines().filter(|l| l.to_lowercase().contains(&needle)).count())).weak()); }
                 });
