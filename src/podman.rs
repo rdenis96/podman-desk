@@ -128,11 +128,19 @@ fn base(bin: String) -> Command {
     c
 }
 
-static CONN: std::sync::RwLock<String> = std::sync::RwLock::new(String::new());
+/// The engine the connection was chosen for, and its name.
+static CONN: std::sync::RwLock<(String, String)> = std::sync::RwLock::new((String::new(), String::new()));
 
 /// The Docker context or Podman connection Tender talks to; empty means the engine's own default.
-pub fn set_connection(name: &str) {
-    *CONN.write().unwrap() = name.to_string();
+/// `for_engine` is the CLI it was picked for: under Auto another engine may be detected, and its commands must not get the name.
+pub fn set_connection(for_engine: &str, name: &str) {
+    *CONN.write().unwrap() = (for_engine.to_string(), name.to_string());
+}
+
+/// The stored connection, if it belongs to the engine in use.
+fn conn_name() -> String {
+    let (e, n) = CONN.read().unwrap().clone();
+    if e == engine().cli() { n } else { String::new() }
 }
 
 /// What goes right after the binary to aim a command at connection `name`. Nerdctl has none, so it ignores the setting.
@@ -146,14 +154,14 @@ pub fn conn_args(e: Engine, name: &str) -> Vec<String> {
 
 /// The connection in use right now ("" for the default, and always for nerdctl).
 pub fn connection() -> String {
-    let n = CONN.read().unwrap().clone();
+    let n = conn_name();
     if conn_args(engine(), &n).is_empty() { String::new() } else { n }
 }
 
 /// The one place an engine command is built (lists, actions, logs, the shell launcher): the connection flag goes in here.
 fn engine_cmd(bin: String) -> Command {
     let mut c = base(bin);
-    c.args(conn_args(engine(), &CONN.read().unwrap()));
+    c.args(conn_args(engine(), &conn_name()));
     c
 }
 
@@ -353,8 +361,8 @@ fn usage_text(text: &str) -> Usage {
 fn volume_usage() -> Usage {
     let df = |a: &[&str]| query(a).ok();
     let found = if engine() == Engine::Podman {
-        // 5.8 prints text only; newer releases accept --format json.
-        df(&["system", "df", "-v", "--format", "json"]).map(|t| usage_json(&t)).filter(|u| !u.is_empty()).or_else(|| df(&["system", "df", "-v"]).map(|t| usage_text(&t)))
+        // The text report, which every release prints: 5.8 runs the whole (slow) df before rejecting --format with -v.
+        df(&["system", "df", "-v"]).map(|t| usage_text(&t))
     } else {
         df(&["system", "df", "-v", "--format", "{{json .}}"]).map(|t| usage_json(&t))
     };
@@ -1006,7 +1014,7 @@ mod fake_engine {
         let log = dir.join("calls.log");
         let _ = std::fs::remove_file(&log);
         set_binary(copy.to_str().unwrap());
-        set_connection("");
+        set_connection("", "");
         set_engine(detect());
         assert_eq!(engine(), e, "engine detected from the CLI's file name");
         log
@@ -1052,12 +1060,16 @@ mod fake_engine {
         assert_eq!(rm(&[a, b]).unwrap(), format!("{a}\n{b}"));
         assert_eq!(rm(&["missing"]).unwrap_err(), "Error response from daemon: No such container: missing");
         // With a context chosen, `--context <name>` is the first argument of every command, logs included.
-        set_connection("work");
+        set_connection("docker", "work");
         let _ = (run(&["ps"]), query(&["info"]), logs("x"), connections());
-        set_connection("");
+        // A name picked under Podman (Auto now finding Docker) is not passed: it would aim every command at nothing.
+        set_connection("podman", "elsewhere");
+        let _ = run(&["version"]);
+        set_connection("", "");
         let calls = std::fs::read_to_string(log).unwrap();
         assert!(calls.contains("--context work ps\n") && calls.contains("--context work info\n") && calls.contains("--context work logs --tail 500 -t x\n"), "{calls}");
         assert!(calls.contains("\ncontext ls --format {{json .}}\n") && !calls.contains("--context work context"), "the list is read without the flag: {calls}");
+        assert!(calls.contains("\nversion\n") && !calls.contains("elsewhere"), "another engine's connection is ignored: {calls}");
         assert_eq!(calls.matches("system df -v --format {{json .}}\n").count(), 1, "the reuse made no second df: {calls}");
         assert!(calls.contains(&format!("rm -f -v {a} {b}\n")) && calls.contains("rm -f -v missing\n"), "{calls}");
     }
@@ -1077,9 +1089,9 @@ mod fake_engine {
         assert_eq!(parse_stats(&json(&["stats", "--no-stream", "--format", "json"]).unwrap())[0].id, "6f2715e9e867");
         // nerdctl exits 0 with empty stdout for `rm -f` of a missing container: that is reported, not shown as done.
         assert_eq!(run(&["rm", "-f", "-v", "missing"]).unwrap_err(), "Nothing was removed: the container is already gone");
-        set_connection("work");
+        set_connection("docker", "work");
         assert_eq!((query(&["--version"]).is_ok(), connection()), (true, String::new()), "nerdctl ignores the setting: the call with no flag has a fixture");
-        set_connection("");
+        set_connection("", "");
     }
 
     #[test]

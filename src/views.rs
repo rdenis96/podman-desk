@@ -320,7 +320,8 @@ pub fn bulk_targets(rows: &[Value], f: &str, state: StateFilter, selected: &Hash
     let mut t = Targets::default();
     for c in shown(rows, f, container_text).filter(|c| state.matches(c) && selected.contains(s(c, "Id"))) {
         let id = s(c, "Id").to_string();
-        if s(c, "State") == "running" { t.stop.push(id.clone()); } else { t.start.push(id.clone()); }
+        // Paused and restarting containers are left to their own row: `start` fails on a paused one and fails the whole batch.
+        match s(c, "State") { "running" => t.stop.push(id.clone()), "exited" | "created" | "configured" | "stopped" => t.start.push(id.clone()), _ => {} }
         t.all.push(id);
     }
     t
@@ -718,6 +719,9 @@ mod tests {
     fn bulk_actions_reach_only_selected_visible_containers() {
         let c = |id: &str, name: &str, state: &str| json!({ "Id": id, "Names": [name], "Image": "img", "State": state, "ExitCode": 0 });
         let rows = [c("1", "web", "running"), c("2", "web-old", "exited"), c("3", "db", "running"), c("4", "db-old", "exited"), c("5", "cache", "exited")];
+        // Paused or restarting: removable, but neither started (start fails on paused) nor stopped from the bar.
+        let odd = bulk_targets(&[c("6", "p", "paused"), c("7", "r", "restarting"), c("8", "n", "created")], "", StateFilter::All, &["6", "7", "8"].iter().map(|i| i.to_string()).collect());
+        assert_eq!((odd.all.len(), odd.start, odd.stop), (3, vec!["8".to_string()], Vec::<String>::new()));
         let sel = |ids: &[&str]| ids.iter().map(|i| i.to_string()).collect::<HashSet<String>>();
         let ids = |v: &[&str]| v.iter().map(|i| i.to_string()).collect::<Vec<String>>();
         // Everything selected, nothing hidden: running ones to stop, the rest to start, all to remove.

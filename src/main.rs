@@ -38,10 +38,12 @@ struct Settings {
     lang: String,
     /// Docker context or Podman connection every command is aimed at; empty means the engine's own default.
     connection: String,
+    /// The engine `connection` was picked for (its CLI name).
+    conn_engine: String,
 }
 
 impl Default for Settings {
-    fn default() -> Self { Self { check_updates: true, theme: egui::ThemePreference::System, refresh: 3, zoom: 1.0, engine: "auto".into(), path: String::new(), lang: "auto".into(), connection: String::new() } }
+    fn default() -> Self { Self { check_updates: true, theme: egui::ThemePreference::System, refresh: 3, zoom: 1.0, engine: "auto".into(), path: String::new(), lang: "auto".into(), connection: String::new(), conn_engine: String::new() } }
 }
 
 impl Settings {
@@ -83,13 +85,14 @@ impl Settings {
             path: v["path"].as_str().unwrap_or("").to_string(),
             lang: v["lang"].as_str().filter(|l| *l == "en" || i18n::LANGS.iter().any(|x| x.0 == *l)).unwrap_or("auto").to_string(),
             connection: v["connection"].as_str().unwrap_or("").to_string(),
+            conn_engine: v["conn_engine"].as_str().unwrap_or("").to_string(),
         }
     }
 
     fn save(&self) {
         if let Some(p) = Self::path() {
             let _ = std::fs::create_dir_all(p.parent().unwrap());
-            let _ = std::fs::write(p, serde_json::json!({ "theme": theme_name(self.theme), "refresh": self.refresh, "zoom": self.zoom, "engine": self.engine, "path": self.path, "check_updates": self.check_updates, "lang": self.lang, "connection": self.connection }).to_string());
+            let _ = std::fs::write(p, serde_json::json!({ "theme": theme_name(self.theme), "refresh": self.refresh, "zoom": self.zoom, "engine": self.engine, "path": self.path, "check_updates": self.check_updates, "lang": self.lang, "connection": self.connection, "conn_engine": self.conn_engine }).to_string());
         }
     }
 }
@@ -108,8 +111,9 @@ fn tab_name(tab: Tab) -> &'static str {
 }
 
 enum Msg {
-    Data(Tab, Result<Value, String>),
-    Stats(Result<Vec<Stat>, String>),
+    /// Generation (see `App::generation`), tab, result, and whether more for this fetch follows (volume sizes).
+    Data(u64, Tab, Result<Value, String>, bool),
+    Stats(u64, Result<Vec<Stat>, String>),
     Update(Result<podman::Update, String>),
     Upgrading(String),
     Upgraded(Result<String, String>),
@@ -193,6 +197,8 @@ struct App {
     upgrading: Option<String>,
     /// Ids of the ticked containers. Only the visible ones are acted on; a refresh drops ids that no longer exist.
     selected: HashSet<String>,
+    /// Bumped on every engine or connection switch, so lists and stats fetched before it are dropped.
+    generation: u64,
     /// The engine's contexts / connections for the Settings row; None while loading.
     conns: Option<Result<Vec<podman::Conn>, String>>,
 }
@@ -260,17 +266,18 @@ impl App {
             tab: Tab::Containers, data: HashMap::new(), filter: String::new(), state_filter: StateFilter::default(), tx, rx,
             last_fetch: Instant::now(), force: true, fetching: false, stats_fetching: false, last_stats: Instant::now(), stats: Stats::new(), hist: VecDeque::new(), busy: 0, status: None,
             offline: None, viewer: None, confirm: None, rename: None, run: None, machine: None, ask: None,
-            path_edit: cfg.path.clone(), cfg, detecting: false, update_checked: false, wsl_stopped: None, upgrading: None, conns: None, selected: HashSet::new(),
+            path_edit: cfg.path.clone(), cfg, detecting: false, update_checked: false, wsl_stopped: None, upgrading: None, conns: None, selected: HashSet::new(), generation: 0,
         };
         app.pick_engine(&cc.egui_ctx);
         app
     }
 
     /// Applies the engine and path settings: an explicit engine at once, Auto in the background.
-    /// Clears everything the old engine showed. An in-flight fetch from the old engine may still land once (tolerated).
+    /// Clears everything the old engine showed; fetches still in flight from it are dropped on arrival (`generation`).
     fn pick_engine(&mut self, ctx: &egui::Context) {
+        self.generation += 1;
         podman::set_binary(&self.cfg.path);
-        podman::set_connection(&self.cfg.connection);
+        podman::set_connection(&self.cfg.conn_engine, &self.cfg.connection);
         self.conns = None;
         self.selected.clear();
         self.data.clear();
@@ -318,13 +325,20 @@ impl App {
     fn fetch(&mut self, ctx: &egui::Context, full: bool) {
         self.fetching = true;
         self.last_fetch = Instant::now();
-        let prev = if full || self.tab != Tab::Volumes { None } else { self.data.get(&Tab::Volumes).cloned() };
-        let (tab, tx, ctx) = (self.tab, self.tx.clone(), ctx.clone());
+        let prev = if self.tab == Tab::Volumes { self.data.get(&Tab::Volumes).cloned() } else { None };
+        let (tab, tx, ctx, generation) = (self.tab, self.tx.clone(), ctx.clone(), self.generation);
         std::thread::spawn(move || {
             let r = match tab {
                 Tab::Containers => podman::json(&["ps", "-a", "--format", "json"]),
                 Tab::Images => podman::json(&["images", "--format", "json"]),
-                Tab::Volumes => podman::json(&["volume", "ls", "--format", "json"]).map(|rows| podman::volumes_with_usage(rows, prev.as_ref())),
+                Tab::Volumes => podman::json(&["volume", "ls", "--format", "json"]).map(|rows| {
+                    let carried = podman::volumes_with_usage(rows.clone(), Some(prev.as_ref().unwrap_or(&Value::Null)));
+                    if !full { return carried; }
+                    // The list now with the sizes it had; df can take long on a big store, so fresh sizes follow.
+                    let _ = tx.send(Msg::Data(generation, tab, Ok(carried), true));
+                    ctx.request_repaint();
+                    podman::volumes_with_usage(rows, None)
+                }),
                 Tab::Networks => podman::json(&["network", "ls", "--format", "json"]),
                 Tab::Pods => podman::json(&["pod", "ps", "--format", "json"]),
                 Tab::Machines => podman::json(&["machine", "list", "--format", "json"]),
@@ -336,7 +350,7 @@ impl App {
                 })(),
                 Tab::Settings => Ok(Value::Null),
             };
-            let _ = tx.send(Msg::Data(tab, r));
+            let _ = tx.send(Msg::Data(generation, tab, r, false));
             ctx.request_repaint();
         });
     }
@@ -344,10 +358,10 @@ impl App {
     fn fetch_stats(&mut self, ctx: &egui::Context) {
         self.stats_fetching = true;
         self.last_stats = Instant::now();
-        let (tx, ctx) = (self.tx.clone(), ctx.clone());
+        let (tx, ctx, generation) = (self.tx.clone(), ctx.clone(), self.generation);
         std::thread::spawn(move || {
             let r = podman::json(&["stats", "--no-stream", "--format", "json"]).map(|v| podman::parse_stats(&v));
-            let _ = tx.send(Msg::Stats(r));
+            let _ = tx.send(Msg::Stats(generation, r));
             ctx.request_repaint();
         });
     }
@@ -395,8 +409,9 @@ impl App {
     fn drain(&mut self, ctx: &egui::Context) {
         while let Ok(m) = self.rx.try_recv() {
             match m {
-                Msg::Data(tab, r) => {
-                    self.fetching = false;
+                Msg::Data(generation, tab, r, more) => {
+                    if !more { self.fetching = false; }
+                    if generation != self.generation { continue; } // from before an engine or connection switch
                     match r {
                         Ok(v) => {
                             self.offline = None;
@@ -406,8 +421,9 @@ impl App {
                         Err(e) => self.offline = Some(e),
                     }
                 }
-                Msg::Stats(r) => {
+                Msg::Stats(generation, r) => {
                     self.stats_fetching = false;
+                    if generation != self.generation { continue; }
                     // podman errors when nothing runs; that just means no numbers.
                     self.stats = r.unwrap_or_default().into_iter().map(|s| (s.id.clone(), s)).collect();
                     let t = totals(self.stats.values());
@@ -835,6 +851,7 @@ impl App {
                                 let on = if self.cfg.connection.is_empty() { c.default } else { c.name == self.cfg.connection };
                                 if ui.selectable_label(on, &c.name).clicked() && !on {
                                     self.cfg.connection = if c.default { String::new() } else { c.name.clone() };
+                                    self.cfg.conn_engine = engine().cli().into();
                                     changed = true;
                                     repick = true;
                                 }
