@@ -291,6 +291,16 @@ pub fn rename_problem(old: &str, new: &str) -> Option<&'static str> {
     else { None }
 }
 
+/// Hide-keys of a list ("c:" containers, "i:" images, "v:" volumes, "n:" networks): what `Act::Remove` hides while its Undo is open.
+pub fn hide_keys(prefix: &str, ids: &[String]) -> Vec<String> { ids.iter().map(|i| format!("{prefix}{i}")).collect() }
+
+/// `rows` without the ones a pending remove hides; `field` is the row's key ("Id", "Name"), `prefix` the list's (see `hide_keys`).
+/// Borrowed as is when nothing is hidden.
+pub fn without_pending<'a>(rows: &'a [Value], prefix: &str, field: &str, hidden: &HashSet<String>) -> std::borrow::Cow<'a, [Value]> {
+    if hidden.is_empty() { return rows.into(); }
+    rows.iter().filter(|r| !hidden.contains(&format!("{prefix}{}", s(r, field)))).cloned().collect::<Vec<_>>().into()
+}
+
 /// `rm -f -v`: anonymous volumes go with their container, since nothing else could find them by name later. Named volumes are kept.
 pub fn rm_args(ids: &[String]) -> Vec<String> { ["rm", "-f", "-v"].map(String::from).into_iter().chain(strings(ids)).collect() }
 
@@ -348,7 +358,7 @@ pub fn bulk_bar(ui: &mut egui::Ui, todo: &Targets, selected: &mut HashSet<String
             selected.clear();
         }
         if go(ui, !todo.all.is_empty(), t("Remove"), t("Remove the selected containers"), Tone::Danger) {
-            *act = Some(Act::Confirm(tf!("Remove {n} containers? Their anonymous volumes go too; named volumes stay.", n = todo.all.len()), rm_args(&todo.all), tf!("Removed {n} containers", n = todo.all.len()), t("Remove").into()));
+            *act = Some(Act::Remove(hide_keys("c:", &todo.all), rm_args(&todo.all), tf!("Removed {n} containers", n = todo.all.len())));
             selected.clear();
         }
         if action(ui, t("Clear"), t("Unselect everything"), Tone::Neutral) { selected.clear(); }
@@ -399,7 +409,7 @@ fn group(ui: &mut egui::Ui, key: &str, name: &str, members: &[&Value], stats: &S
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     more(ui, |ui| {
                         if item(ui, t("Remove all"), true) {
-                            *act = Some(Act::Confirm(tf!("Remove all {n} containers in {name}? Their anonymous volumes go too; named volumes stay.", n = ids.len(), name = name), rm_args(&ids), tf!("Removed {n} containers", n = ids.len()), t("Remove").into()));
+                            *act = Some(Act::Remove(hide_keys("c:", &ids), rm_args(&ids), tf!("Removed {n} containers", n = ids.len())));
                         }
                     });
                     if running > 0 && btn(ui, t("Stop all"), t("Stop the running containers")) {
@@ -439,7 +449,7 @@ fn container_row(ui: &mut egui::Ui, c: &Value, stats: &Stats, selected: &mut Has
             if state == "running" && item(ui, t("Restart"), false) { *act = Some(Act::Exec(vec!["restart".into(), id.clone()], tf!("Restarted {name}", name = name))); }
             if item(ui, t("Info"), false) { *act = Some(Act::Inspect(name.clone(), vec!["inspect".into(), id.clone()])); }
             if item(ui, t("Rename"), false) { *act = Some(Act::Rename(id.clone(), name.clone())); }
-            if item(ui, t("Remove"), true) { *act = Some(Act::Confirm(tf!("Remove container {name}? Its anonymous volumes go too; named volumes stay.", name = name), rm_args(std::slice::from_ref(&id)), tf!("Removed {name}", name = name), t("Remove").into())); }
+            if item(ui, t("Remove"), true) { *act = Some(Act::Remove(hide_keys("c:", std::slice::from_ref(&id)), rm_args(std::slice::from_ref(&id)), tf!("Removed {name}", name = name))); }
         });
         if btn(ui, t("Logs"), t("Show logs")) { *act = Some(Act::Logs(id.clone())); }
         if state == "running" {
@@ -451,7 +461,7 @@ fn container_row(ui: &mut egui::Ui, c: &Value, stats: &Stats, selected: &mut Has
 
 // ---------- other tabs ----------
 
-pub fn images(ui: &mut egui::Ui, rows: &[Value], f: &str, act: &mut Option<Act>) {
+pub fn images(ui: &mut egui::Ui, rows: &[Value], f: &str, hidden: &HashSet<String>, act: &mut Option<Act>) {
     if empty(ui, rows.len(), t("No images yet."), Some((t("Pull image"), t("Download an image"), Act::Ask(Ask::Pull))), act) { return; }
     // podman lists an image once per tag; show one row per tag, each image once.
     let mut seen = std::collections::HashSet::new();
@@ -463,6 +473,8 @@ pub fn images(ui: &mut egui::Ui, rows: &[Value], f: &str, act: &mut Option<Act>)
             (if n.is_empty() { vec!["<none>".to_string()] } else { n }).into_iter().map(move |name| (i, name))
         })
         .filter(|(_, name)| f.is_empty() || name.to_lowercase().contains(f))
+        // A pending remove names the tag, or the id of an untagged image (see `target` below).
+        .filter(|(i, name)| !hidden.contains(&format!("i:{}", if name == "<none>" { s(i, "Id") } else { name.as_str() })))
         .collect();
     if no_match(ui, f, tags.len()) { return; }
     for (i, name) in tags {
@@ -472,7 +484,7 @@ pub fn images(ui: &mut egui::Ui, rows: &[Value], f: &str, act: &mut Option<Act>)
         let target = if name == "<none>" { id.clone() } else { name.clone() };
         let what = if name == "<none>" { short(&id).to_string() } else { name.clone() };
         row(ui, None, &name, &sub, |ui| {
-            if danger(ui, t("Remove"), t("Remove image")) { *act = Some(Act::Confirm(tf!("Remove image {name}?", name = what), vec!["rmi".into(), target.clone()], tf!("Removed image {name}", name = what), t("Remove").into())); }
+            if danger(ui, t("Remove"), t("Remove image")) { *act = Some(Act::Remove(hide_keys("i:", std::slice::from_ref(&target)), vec!["rmi".into(), target.clone()], tf!("Removed image {name}", name = what))); }
             if btn(ui, t("Info"), t("Inspect")) { *act = Some(Act::Inspect(name.clone(), vec!["image".into(), "inspect".into(), id.clone()])); }
             if primary(ui, t("Run"), t("Run a container from this image")) { *act = Some(Act::Run(target.clone())); }
         });
@@ -492,7 +504,7 @@ pub fn volumes(ui: &mut egui::Ui, rows: &[Value], f: &str, act: &mut Option<Act>
             _ => place,
         };
         row(ui, None, &name, &sub, |ui| {
-            if danger(ui, t("Remove"), t("Remove volume")) { *act = Some(Act::Confirm(tf!("Remove volume {name}? Its data is lost.", name = name), vec!["volume".into(), "rm".into(), name.clone()], tf!("Removed volume {name}", name = name), t("Remove").into())); }
+            if danger(ui, t("Remove"), t("Remove volume")) { *act = Some(Act::Remove(hide_keys("v:", std::slice::from_ref(&name)), vec!["volume".into(), "rm".into(), name.clone()], tf!("Removed volume {name}", name = name))); }
         });
     }
 }
@@ -508,7 +520,7 @@ pub fn networks(ui: &mut egui::Ui, rows: &[Value], f: &str, act: &mut Option<Act
         let name = s(n, "name").to_string();
         let sub = format!("{}  ·  {}", s(n, "driver"), n.pointer("/subnets/0/subnet").and_then(Value::as_str).unwrap_or(t("no subnet")));
         row(ui, None, &name, &sub, |ui| {
-            if !BUILT_IN_NETWORKS.contains(&name.as_str()) && danger(ui, t("Remove"), t("Remove network")) { *act = Some(Act::Confirm(tf!("Remove network {name}?", name = name), vec!["network".into(), "rm".into(), name.clone()], tf!("Removed network {name}", name = name), t("Remove").into())); }
+            if !BUILT_IN_NETWORKS.contains(&name.as_str()) && danger(ui, t("Remove"), t("Remove network")) { *act = Some(Act::Remove(hide_keys("n:", std::slice::from_ref(&name)), vec!["network".into(), "rm".into(), name.clone()], tf!("Removed network {name}", name = name))); }
         });
     }
 }
@@ -740,6 +752,20 @@ mod tests {
         let mut s = sel(&["1", "9"]);
         prune_selection(&mut s, &json!(rows));
         assert_eq!(s, sel(&["1"]));
+    }
+
+    #[test]
+    fn pending_removes_are_hidden_from_their_own_list_only() {
+        let rows = [json!({ "Id": "a", "Name": "a" }), json!({ "Id": "b", "Name": "b" })];
+        let hide = |ks: &[&str]| ks.iter().map(|k| k.to_string()).collect::<HashSet<String>>();
+        let left = |h: &HashSet<String>, prefix: &str, field: &str| without_pending(&rows, prefix, field, h).iter().map(|r| s(r, "Id").to_string()).collect::<Vec<_>>();
+        assert_eq!(left(&hide(&[]), "c:", "Id"), ["a", "b"]);
+        assert_eq!(left(&hide(&["c:a"]), "c:", "Id"), ["b"]);
+        assert_eq!(left(&hide(&["c:a", "c:b"]), "c:", "Id"), Vec::<String>::new());
+        // A volume or network of the same name does not hide the container; the field is the list's own.
+        assert_eq!(left(&hide(&["v:a", "n:b"]), "c:", "Id"), ["a", "b"]);
+        assert_eq!(left(&hide(&["v:b"]), "v:", "Name"), ["a"]);
+        assert_eq!(hide_keys("c:", &["x".to_string()]), ["c:x"]);
     }
 
     #[test]

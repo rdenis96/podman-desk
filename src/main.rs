@@ -101,6 +101,9 @@ fn theme_name(p: egui::ThemePreference) -> &'static str {
     match p { egui::ThemePreference::System => "system", egui::ThemePreference::Dark => "dark", egui::ThemePreference::Light => "light" }
 }
 
+/// How long a quit or an engine switch waits for each pending remove.
+const FLUSH_SECS: u64 = 10;
+
 const TABS: [Tab; 7] = [Tab::Containers, Tab::Images, Tab::Volumes, Tab::Networks, Tab::Pods, Tab::Machines, Tab::System];
 
 fn tab_name(tab: Tab) -> &'static str {
@@ -117,7 +120,8 @@ enum Msg {
     Update(Result<podman::Update, String>),
     Upgrading(String),
     Upgraded(Result<String, String>),
-    Done(Result<String, String>),
+    /// The result, and the hide-keys of a remove that ran (see `App::settling`); empty for everything else.
+    Done(Result<String, String>, Vec<String>),
     Text(String, Result<String, String>),
     Engine(Engine),
     /// The engine they were listed for, and the list.
@@ -131,6 +135,9 @@ enum Act {
     Exec(Vec<String>, String),
     /// Question, command, the footer summary on success, and the verb on the confirm button ("Remove").
     Confirm(String, Vec<String>, String, String),
+    /// A remove with Undo: what to hide from the lists (see `views::hide_keys`), the command, and the footer summary.
+    /// Nothing runs for `UNDO_SECS`; then the command does.
+    Remove(Vec<String>, Vec<String>, String),
     Logs(String),
     Inspect(String, Vec<String>),
     Shell(String),
@@ -142,6 +149,12 @@ enum Act {
     Ask(Ask),
     NewMachine,
 }
+
+/// How long a remove can be undone.
+const UNDO_SECS: u64 = 6;
+
+/// A remove waiting out its Undo window.
+struct Pending { keys: Vec<String>, args: Vec<String>, done: String, due: Instant }
 
 #[derive(Clone, Copy, PartialEq)]
 enum Ask { Pull, Volume, Network }
@@ -201,6 +214,12 @@ struct App {
     generation: u64,
     /// The engine's contexts / connections for the Settings row; None while loading.
     conns: Option<Result<Vec<podman::Conn>, String>>,
+    /// Removes in their Undo window. Their items are hidden from the lists; nothing has run yet.
+    pending: Vec<Pending>,
+    /// Hide-keys of removes whose command is running: still hidden, so the item does not flash back before the next list.
+    settling: HashSet<String>,
+    /// Keys whose command finished; they stop being hidden when the next list arrives (a failed remove shows again then).
+    released: HashSet<String>,
 }
 
 fn new_machine_form() -> (podman::NewMachine, String) {
@@ -266,7 +285,7 @@ impl App {
             tab: Tab::Containers, data: HashMap::new(), filter: String::new(), state_filter: StateFilter::default(), tx, rx,
             last_fetch: Instant::now(), force: true, fetching: false, stats_fetching: false, last_stats: Instant::now(), stats: Stats::new(), hist: VecDeque::new(), busy: 0, status: None,
             offline: None, viewer: None, confirm: None, rename: None, run: None, machine: None, ask: None,
-            path_edit: cfg.path.clone(), cfg, detecting: false, update_checked: false, wsl_stopped: None, upgrading: None, conns: None, selected: HashSet::new(), generation: 0,
+            path_edit: cfg.path.clone(), cfg, detecting: false, update_checked: false, wsl_stopped: None, upgrading: None, conns: None, selected: HashSet::new(), generation: 0, pending: vec![], settling: HashSet::new(), released: HashSet::new(),
         };
         app.pick_engine(&cc.egui_ctx);
         app
@@ -275,6 +294,8 @@ impl App {
     /// Applies the engine and path settings: an explicit engine at once, Auto in the background.
     /// Clears everything the old engine showed; fetches still in flight from it are dropped on arrival (`generation`).
     fn pick_engine(&mut self, ctx: &egui::Context) {
+        // Pending removes were aimed at the old host: run them now, before the binary and connection change under them.
+        let failed = self.flush_pending();
         self.generation += 1;
         podman::set_binary(&self.cfg.path);
         podman::set_connection(&self.cfg.conn_engine, &self.cfg.connection);
@@ -283,7 +304,7 @@ impl App {
         self.data.clear();
         self.stats.clear();
         self.hist.clear();
-        (self.offline, self.status, self.update) = (None, None, None);
+        (self.offline, self.status, self.update) = (None, failed.into_iter().next().map(|e| (false, e, Instant::now())), None);
         (self.force, self.fetching, self.stats_fetching) = (true, false, false);
         self.wsl_stopped = None;
         match Engine::from_name(&self.cfg.engine) {
@@ -366,13 +387,33 @@ impl App {
         });
     }
 
+    /// Runs every pending remove now and waits for them (side by side, each given `FLUSH_SECS`). For a quit or an engine
+    /// switch, when the UI cannot wait for the usual messages. Returns the errors.
+    fn flush_pending(&mut self) -> Vec<String> {
+        let jobs = std::mem::take(&mut self.pending);
+        self.settling.clear();
+        std::thread::scope(|sc| {
+            let runs: Vec<_> = jobs.iter().map(|p| sc.spawn(|| podman::run_within(&p.args.iter().map(String::as_str).collect::<Vec<_>>(), FLUSH_SECS))).collect();
+            runs.into_iter().filter_map(|r| r.join().ok().and_then(Result::err)).collect()
+        })
+    }
+
+    /// Keys of everything a remove has hidden, for the lists.
+    fn hidden(&self) -> HashSet<String> {
+        self.pending.iter().flat_map(|p| p.keys.iter().cloned()).chain(self.settling.iter().cloned()).collect()
+    }
+
     /// Runs a CLI command in the background, reports the result, then refreshes.
-    fn exec(&mut self, ctx: &egui::Context, args: Vec<String>, done: String) {
+    fn exec(&mut self, ctx: &egui::Context, args: Vec<String>, done: String) { self.exec_hiding(ctx, args, done, vec![]); }
+
+    /// `exec` for a remove: its hide-keys stay hidden until the command has finished and a list has arrived.
+    fn exec_hiding(&mut self, ctx: &egui::Context, args: Vec<String>, done: String, keys: Vec<String>) {
+        self.settling.extend(keys.iter().cloned());
         self.busy += 1;
         let (tx, ctx) = (self.tx.clone(), ctx.clone());
         std::thread::spawn(move || {
             let a: Vec<&str> = args.iter().map(String::as_str).collect();
-            let _ = tx.send(Msg::Done(podman::run(&a).map(|_| if done.is_empty() { tf!("{cli} {args}  (done)", cli = engine().cli(), args = args.join(" ")) } else { done })));
+            let _ = tx.send(Msg::Done(podman::run(&a).map(|_| if done.is_empty() { tf!("{cli} {args}  (done)", cli = engine().cli(), args = args.join(" ")) } else { done }), keys));
             ctx.request_repaint();
         });
     }
@@ -412,6 +453,7 @@ impl App {
                 Msg::Data(generation, tab, r, more) => {
                     if !more { self.fetching = false; }
                     if generation != self.generation { continue; } // from before an engine or connection switch
+                    if !more { let gone = std::mem::take(&mut self.released); self.settling.retain(|k| !gone.contains(k)); }
                     match r {
                         Ok(v) => {
                             self.offline = None;
@@ -438,7 +480,8 @@ impl App {
                     if r.is_ok() { self.update = None; self.force = true; }
                     self.status = Some((r.is_ok(), r.unwrap_or_else(|e| e), Instant::now()));
                 }
-                Msg::Done(r) => {
+                Msg::Done(r, keys) => {
+                    self.released.extend(keys);
                     self.busy = self.busy.saturating_sub(1);
                     self.status = Some(match r { Ok(m) => (true, m, Instant::now()), Err(e) => (false, e, Instant::now()) });
                     self.force = true; // refresh right away
@@ -495,13 +538,18 @@ impl App {
         match act {
             Act::Exec(a, done) => self.exec(ctx, a, done),
             Act::Confirm(m, a, done, verb) => self.confirm = Some((m, a, done, verb)),
+            Act::Remove(keys, args, done) => {
+                self.selected.retain(|id| !keys.contains(&format!("c:{id}")));
+                self.pending.push(Pending { keys, args, done, due: Instant::now() + Duration::from_secs(UNDO_SECS) });
+                ctx.request_repaint();
+            }
             Act::Logs(id) => self.view(ctx, tf!("Logs · {id}", id = &id[..12.min(id.len())]), Some(id.clone()), vec!["logs".into(), id]),
             Act::Inspect(t, a) => self.view(ctx, tf!("Inspect · {name}", name = t), None, a),
             Act::Shell(id) => {
                 self.busy += 1;
                 let (tx, ctx) = (self.tx.clone(), ctx.clone());
                 std::thread::spawn(move || {
-                    let _ = tx.send(Msg::Done(podman::open_shell(&id).map(|_| tf!("Opened a shell in {id}", id = &id[..12.min(id.len())]))));
+                    let _ = tx.send(Msg::Done(podman::open_shell(&id).map(|_| tf!("Opened a shell in {id}", id = &id[..12.min(id.len())])), vec![]));
                     ctx.request_repaint();
                 });
             }
@@ -516,9 +564,21 @@ impl App {
 }
 
 impl eframe::App for App {
+    /// Runs before every `ui`, and alone while the window is hidden (see the tray): so replies and Undo timers keep going.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.drain(ctx);
+        let now = Instant::now();
+        let (due, wait): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pending).into_iter().partition(|p| p.due <= now);
+        self.pending = wait;
+        for p in due { self.exec_hiding(ctx, p.args, p.done, p.keys); }
+        if let Some(next) = self.pending.iter().map(|p| p.due).min() { ctx.request_repaint_after(next.saturating_duration_since(now)); }
+    }
+
+    /// Whatever way Tender ends, removes still in their Undo window run first.
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) { self.flush_pending(); }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        self.drain(&ctx);
         self.keys(&ctx);
         // Successes fade; errors stay (they have a Details button). The 1 s repaint below makes this happen while idle. "Updating…" lasts as long as the update.
         if self.upgrading.is_none() && self.status.as_ref().is_some_and(|(ok, _, at)| *ok && at.elapsed() >= Duration::from_secs(6)) { self.status = None; }
@@ -614,6 +674,20 @@ impl eframe::App for App {
                 });
             });
         });
+        let mut undo: Option<usize> = None;
+        if !self.pending.is_empty() {
+            let now = Instant::now();
+            egui::Panel::bottom("undo").show(ui, |ui| {
+                for (i, p) in self.pending.iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        ui.label(&p.done);
+                        if action(ui, t("Undo"), t("Bring it back; nothing is removed"), Tone::Primary) { undo = Some(i); }
+                        ui.label(RichText::new(tf!("{secs} s", secs = p.due.saturating_duration_since(now).as_secs_f32().ceil() as u64)).weak());
+                    });
+                }
+            });
+        }
+        if let Some(i) = undo { self.pending.remove(i); }
         let mut dismiss = false;
         let mut upgrade = false;
         let mut new_machine = false;
@@ -708,11 +782,15 @@ impl eframe::App for App {
             });
             ui.add_space(6.0);
             let f = self.filter.to_lowercase();
-            let rows: &[Value] = self.data.get(&self.tab).and_then(Value::as_array).map_or(&[], Vec::as_slice);
             if self.tab == Tab::Settings {
                 egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| self.settings_page(ui));
                 return;
             }
+            let hidden = self.hidden();
+            // Which key the removes of this tab use; "-" matches nothing.
+            let (prefix, field) = match self.tab { Tab::Containers => ("c:", "Id"), Tab::Volumes => ("v:", "Name"), Tab::Networks => ("n:", "name"), _ => ("-", "") };
+            let rows = without_pending(self.data.get(&self.tab).and_then(Value::as_array).map_or(&[], Vec::as_slice), prefix, field, &hidden);
+            let rows: &[Value] = &rows;
             if self.offline.is_some() { return; } // do not show stale rows under the error banner
             if self.tab == Tab::Containers && !rows.is_empty() { pills(ui, rows, &mut self.state_filter); }
             if self.tab == Tab::Containers && !self.selected.is_empty() {
@@ -722,7 +800,7 @@ impl eframe::App for App {
             egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| match self.tab {
                 Tab::Settings => {}
                 Tab::Containers => containers(ui, rows, &f, self.state_filter, &self.stats, &mut self.selected, &mut act),
-                Tab::Images => images(ui, rows, &f, &mut act),
+                Tab::Images => images(ui, rows, &f, &hidden, &mut act),
                 Tab::Volumes => volumes(ui, rows, &f, &mut act),
                 Tab::Networks => networks(ui, rows, &f, &mut act),
                 Tab::Pods => pods(ui, rows, &f, &mut act),
