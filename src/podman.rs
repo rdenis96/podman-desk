@@ -128,7 +128,44 @@ fn base(bin: String) -> Command {
     c
 }
 
-fn cmd() -> Command { base(bin()) }
+/// The engine the connection was chosen for, and its name.
+static CONN: std::sync::RwLock<(String, String)> = std::sync::RwLock::new((String::new(), String::new()));
+
+/// The Docker context or Podman connection Tender talks to; empty means the engine's own default.
+/// `for_engine` is the CLI it was picked for: under Auto another engine may be detected, and its commands must not get the name.
+pub fn set_connection(for_engine: &str, name: &str) {
+    *CONN.write().unwrap() = (for_engine.to_string(), name.to_string());
+}
+
+/// The stored connection, if it belongs to the engine in use.
+fn conn_name() -> String {
+    let (e, n) = CONN.read().unwrap().clone();
+    if e == engine().cli() { n } else { String::new() }
+}
+
+/// What goes right after the binary to aim a command at connection `name`. Nerdctl has none, so it ignores the setting.
+pub fn conn_args(e: Engine, name: &str) -> Vec<String> {
+    match (e, name) {
+        (_, "") | (Engine::Nerdctl, _) => vec![],
+        (Engine::Docker, n) => vec!["--context".into(), n.into()],
+        (Engine::Podman, n) => vec!["--connection".into(), n.into()],
+    }
+}
+
+/// The connection in use right now ("" for the default, and always for nerdctl).
+pub fn connection() -> String {
+    let n = conn_name();
+    if conn_args(engine(), &n).is_empty() { String::new() } else { n }
+}
+
+/// The one place an engine command is built (lists, actions, logs, the shell launcher): the connection flag goes in here.
+fn engine_cmd(bin: String) -> Command {
+    let mut c = base(bin);
+    c.args(conn_args(engine(), &conn_name()));
+    c
+}
+
+fn cmd() -> Command { engine_cmd(bin()) }
 
 pub fn is_wsl() -> bool { wsl_words(&bin()).is_some() }
 
@@ -270,6 +307,87 @@ pub fn run_within(args: &[&str], secs: u64) -> Result<String, String> {
 /// How long a list or stats query may take.
 pub fn query(args: &[&str]) -> Result<String, String> { run_within(args, 30) }
 
+/// A Docker context or a Podman connection, as Settings lists them. `default` is the one the engine uses when nothing is passed.
+pub struct Conn { pub name: String, pub default: bool }
+
+/// Docker prints one JSON object per line (`Current`), Podman an array (`Default`).
+pub fn parse_connections(text: &str) -> Vec<Conn> {
+    let rows: Vec<Value> = match serde_json::from_str::<Value>(text.trim()) {
+        Ok(Value::Array(a)) => a,
+        _ => text.lines().filter_map(|l| serde_json::from_str(l.trim()).ok()).collect(),
+    };
+    rows.iter().filter(|r| !s(r, "Name").is_empty())
+        .map(|r| Conn { name: s(r, "Name").to_string(), default: r["Current"].as_bool().or(r["Default"].as_bool()).unwrap_or(false) }).collect()
+}
+
+/// Lists the engine's contexts / connections. Run without the connection flag: it is the list the flag is chosen from.
+pub fn connections() -> Result<Vec<Conn>, String> {
+    let args: &[&str] = match engine() {
+        Engine::Docker => &["context", "ls", "--format", "{{json .}}"],
+        Engine::Podman => &["system", "connection", "ls", "--format", "json"],
+        Engine::Nerdctl => return Ok(vec![]),
+    };
+    match output_within(base(bin()).args(args), 10).map_err(not_found)? {
+        Some(out) => text_of(out).map(|t| parse_connections(&t)),
+        None => Err(tf!("{cli} did not answer within {secs} s", cli = engine().cli(), secs = 10)),
+    }
+}
+
+/// Volume name -> (size in bytes, containers using it).
+pub type Usage = std::collections::HashMap<String, (u64, u64)>;
+
+/// `system df -v` as JSON. Docker and nerdctl: Name, Links and Size as text ("3MB"). Newer Podman: VolumeName, Links and Size as numbers.
+fn usage_json(text: &str) -> Usage {
+    let v: Value = serde_json::from_str(text.trim()).unwrap_or(Value::Null);
+    v["Volumes"].as_array().map(|a| a.iter().filter_map(|r| {
+        let name = r["Name"].as_str().or(r["VolumeName"].as_str())?;
+        let size = match &r["Size"] { Value::Number(n) => n.as_u64()?, Value::String(t) if !t.trim().eq_ignore_ascii_case("n/a") => parse_bytes(t), _ => return None };
+        let links = match &r["Links"] { Value::Number(n) => n.as_u64(), Value::String(t) => t.trim().parse().ok(), _ => None };
+        Some((name.to_string(), (size, links.unwrap_or(0))))
+    }).collect()).unwrap_or_default()
+}
+
+/// Podman 5.8's text report: after "Local Volumes space usage:" and a header line come rows of name, links and a human size.
+fn usage_text(text: &str) -> Usage {
+    let mut lines = text.lines().skip_while(|l| l.trim() != "Local Volumes space usage:").skip(1).skip_while(|l| l.trim().is_empty()).skip(1);
+    let mut out = Usage::new();
+    while let Some(w) = lines.next().map(|l| l.split_whitespace().collect::<Vec<_>>()).filter(|w| !w.is_empty()) {
+        if let [name, links, size, ..] = w[..] { out.insert(name.to_string(), (parse_bytes(size), links.parse().unwrap_or(0))); }
+    }
+    out
+}
+
+/// One `system df -v` for every volume's size. Any failure gives an empty map: the list then simply shows no sizes.
+fn volume_usage() -> Usage {
+    let df = |a: &[&str]| query(a).ok();
+    let found = if engine() == Engine::Podman {
+        // The text report, which every release prints: 5.8 runs the whole (slow) df before rejecting --format with -v.
+        df(&["system", "df", "-v"]).map(|t| usage_text(&t))
+    } else {
+        df(&["system", "df", "-v", "--format", "{{json .}}"]).map(|t| usage_json(&t))
+    };
+    found.unwrap_or_default()
+}
+
+/// Writes UsedSize and UsedBy into each volume row that has a usage entry.
+fn add_usage(rows: &mut Value, usage: &Usage) {
+    for r in rows.as_array_mut().into_iter().flatten() {
+        if let Some((size, links)) = usage.get(s(r, "Name")).copied() { r["UsedSize"] = size.into(); r["UsedBy"] = links.into(); }
+    }
+}
+
+/// The usage a volume list already carries (the sizes are not re-read on every poll, only on load, switch and Refresh).
+fn usage_of(rows: &Value) -> Usage {
+    rows.as_array().into_iter().flatten().filter_map(|r| Some((s(r, "Name").to_string(), (r["UsedSize"].as_u64()?, r["UsedBy"].as_u64()?)))).collect()
+}
+
+/// A volume list with sizes: freshly read, or carried over from `previous` when that is given.
+pub fn volumes_with_usage(mut rows: Value, previous: Option<&Value>) -> Value {
+    let usage = previous.map_or_else(volume_usage, usage_of);
+    add_usage(&mut rows, &usage);
+    rows
+}
+
 /// Podman's own `--format json` for Podman; Docker and nerdctl are asked in their format and translated to the same shapes.
 pub fn json(args: &[&str]) -> Result<Value, String> {
     if engine() != Engine::Podman { return crate::docker::query(args); }
@@ -312,11 +430,11 @@ pub fn logs(id: &str) -> Result<String, String> {
 pub fn open_shell(id: &str) -> Result<(), String> {
     run(&["exec", id, "sh", "-c", "true"]).map_err(|e| tf!("Cannot open a shell: {error}", error = e))?;
     #[cfg(target_os = "macos")]
-    { mac_terminal(&shell_line(&bin(), id)) }
+    { mac_terminal(&shell_line(&bin(), &conn_args(engine(), &conn_name()), id)) }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        let mut c = base(bin());
+        let mut c = engine_cmd(bin());
         c.args(["exec", "-it", id, "sh", "-c", SHELL_PICK]);
         c.creation_flags(0x0000_0010); // CREATE_NEW_CONSOLE; no cmd.exe, so paths with spaces are fine
         c.spawn().map(|_| ()).map_err(|e| tf!("Cannot start {cli}: {error}", cli = engine().cli(), error = e))
@@ -332,8 +450,9 @@ const SHELL_PICK: &str = "command -v bash >/dev/null 2>&1 && exec bash || exec s
 fn sh_quote(s: &str) -> String { format!("'{}'", s.replace('\'', "'\\''")) }
 
 #[cfg(any(test, target_os = "macos"))]
-fn shell_line(bin: &str, id: &str) -> String {
-    format!("{} exec -it {} sh -c {}", sh_quote(bin), sh_quote(id), sh_quote(SHELL_PICK))
+fn shell_line(bin: &str, conn: &[String], id: &str) -> String {
+    let conn: String = conn.iter().map(|a| format!("{} ", sh_quote(a))).collect();
+    format!("{} {conn}exec -it {} sh -c {}", sh_quote(bin), sh_quote(id), sh_quote(SHELL_PICK))
 }
 
 /// AppleScript that opens a new Terminal window running `line`.
@@ -702,13 +821,58 @@ mod tests {
     #[test]
     fn mac_terminal_command_is_quoted() {
         assert_eq!(sh_quote("it's"), "'it'\\''s'");
-        let l = shell_line("/opt/homebrew/bin/podman", "abc123");
+        let l = shell_line("/opt/homebrew/bin/podman", &[], "abc123");
         assert!(l.starts_with("'/opt/homebrew/bin/podman' exec -it 'abc123' sh -c 'command -v bash"));
         // A hostile name must stay one quoted word, and AppleScript quotes/backslashes must be escaped.
-        let evil = shell_line("p", "x'; rm -rf ~; '");
+        let evil = shell_line("p", &[], "x'; rm -rf ~; '");
         assert!(evil.contains("'x'\\''; rm -rf ~; '\\'''"));
         assert_eq!(terminal_script("echo \"a\\b\""), "tell application \"Terminal\"\nactivate\ndo script \"echo \\\"a\\\\b\\\"\"\nend tell");
         assert!(MAC_DIRS.contains(&"/opt/homebrew/bin"));
+        assert!(shell_line("docker", &conn_args(Engine::Docker, "work"), "abc").starts_with("'docker' '--context' 'work' exec -it 'abc'"));
+    }
+
+    #[test]
+    fn the_connection_flag_follows_the_engine() {
+        assert!(conn_args(Engine::Docker, "").is_empty() && conn_args(Engine::Podman, "").is_empty());
+        assert_eq!(conn_args(Engine::Docker, "work"), ["--context", "work"]);
+        assert_eq!(conn_args(Engine::Podman, "remote"), ["--connection", "remote"]);
+        assert!(conn_args(Engine::Nerdctl, "work").is_empty(), "nerdctl has no connections");
+    }
+
+    #[test]
+    fn connections_are_read_from_docker_lines_and_podman_arrays() {
+        let d = parse_connections("{\"Current\":false,\"Name\":\"work\"}\n{\"Current\":true,\"Name\":\"default\"}\n");
+        assert_eq!(d.iter().map(|c| (c.name.as_str(), c.default)).collect::<Vec<_>>(), [("work", false), ("default", true)]);
+        let p = parse_connections(r#"[{"Name":"m1","URI":"ssh://x","Default":false},{"Name":"m1-root","Default":true}]"#);
+        assert_eq!(p.iter().map(|c| (c.name.as_str(), c.default)).collect::<Vec<_>>(), [("m1", false), ("m1-root", true)]);
+        assert!(parse_connections("").is_empty() && parse_connections("[]").is_empty());
+    }
+
+    #[test]
+    fn volume_usage_from_json_and_from_the_text_report() {
+        // Docker and nerdctl: sizes as text, links as text.
+        let d = usage_json(r#"{"Images":[],"Volumes":[{"Name":"a","Links":"2","Size":"3MB"},{"Name":"b","Links":"0","Size":"0B"},{"Name":"c","Links":"N/A","Size":"N/A"}]}"#);
+        assert_eq!((d["a"], d["b"], d.len()), ((3_000_000, 2), (0, 0), 2), "a size of N/A is left out");
+        // Newer Podman: bytes and counts as numbers.
+        assert_eq!(usage_json(r#"{"Volumes":[{"VolumeName":"v","Links":1,"Size":2048,"ReclaimableSize":0}]}"#)["v"], (2048, 1));
+        assert!(usage_json("").is_empty() && usage_json("{}").is_empty() && usage_json("not json").is_empty());
+
+        let t = "Images space usage:\n\nREPOSITORY  TAG\n\nLocal Volumes space usage:\n\nVOLUME NAME  LINKS  SIZE\ndemo-vol     1      1.05MB\nempty        0      0B\n\n";
+        let u = usage_text(t);
+        assert_eq!((u["demo-vol"], u["empty"], u.len()), ((1_050_000, 1), (0, 0), 2));
+        assert!(usage_text("Images space usage:\n\nREPOSITORY  TAG\n").is_empty(), "no volume section");
+        assert!(usage_text("Local Volumes space usage:\n\nVOLUME NAME  LINKS  SIZE\n").is_empty(), "no rows");
+        assert_eq!(usage_text("Local Volumes space usage:\nVOLUME NAME  LINKS  SIZE\nx  3  2kB").len(), 1, "no trailing blank line");
+    }
+
+    #[test]
+    fn usage_is_merged_into_volume_rows_and_read_back() {
+        let mut rows = serde_json::json!([{ "Name": "a" }, { "Name": "gone" }]);
+        let usage: Usage = [("a".to_string(), (5, 2))].into();
+        add_usage(&mut rows, &usage);
+        assert_eq!((rows[0]["UsedSize"].as_u64(), rows[0]["UsedBy"].as_u64()), (Some(5), Some(2)));
+        assert!(rows[1].get("UsedSize").is_none(), "unknown volume: no size shown");
+        assert_eq!(usage_of(&rows), usage);
     }
 
     /// Live check against a real engine: `TENDER_ENGINE=docker [TENDER_PATH=...] cargo test live_engine -- --ignored --nocapture`.
@@ -850,6 +1014,7 @@ mod fake_engine {
         let log = dir.join("calls.log");
         let _ = std::fs::remove_file(&log);
         set_binary(copy.to_str().unwrap());
+        set_connection("", "");
         set_engine(detect());
         assert_eq!(engine(), e, "engine detected from the CLI's file name");
         log
@@ -875,6 +1040,8 @@ mod fake_engine {
         assert_eq!(i.len(), 1, "two tags of one image merge");
         assert_eq!(i[0]["Names"], serde_json::json!(["demo-tender/alpine:extra", "alpine:3.21"]));
         assert_eq!(s(&rows(&["volume", "ls", "--format", "json"])[0], "Name"), "demo-tender-vol");
+        let c = connections().unwrap();
+        assert_eq!((c[0].name.as_str(), c[0].default), ("default", true));
         let n = rows(&["network", "ls", "--format", "json"]);
         assert_eq!((n[0]["subnets"][0]["subnet"].as_str(), n[1]["subnets"][0]["subnet"].as_str()), (Some("172.17.0.0/16"), Some("172.18.0.0/16")));
         assert!(rows(&["pod", "ps", "--format", "json"]).is_empty());
@@ -882,13 +1049,28 @@ mod fake_engine {
         assert!(s(web, "Id").starts_with(&st[0].id));
         assert_eq!(json(&["info", "--format", "json"]).unwrap()["host"]["cpus"], 24);
         assert_eq!(rows(&["system", "df", "--format", "json"])[0]["RawSize"], 1_738_000_000u64);
+        // One `system df -v` puts each volume's size and users into the list rows the Volumes tab draws.
+        let v = volumes_with_usage(json(&["volume", "ls", "--format", "json"]).unwrap(), None);
+        assert_eq!((v[0]["UsedSize"].as_u64(), v[0]["UsedBy"].as_u64()), (Some(3_000_000), Some(0)));
+        assert_eq!(volumes_with_usage(v.clone(), Some(&v)), v, "a timed poll reuses the sizes it has");
         assert!(logs(s(web, "Id")).unwrap().ends_with("Z hello\n2026-12-19T18:40:07.081496064Z oops"));
         // What the Remove buttons send: -v takes anonymous volumes along (checked live: named volumes stay).
         let rm = |ids: &[&str]| { let a = crate::views::rm_args(&ids.iter().map(|i| i.to_string()).collect::<Vec<_>>()); run(&a.iter().map(String::as_str).collect::<Vec<_>>()) };
         let (a, b) = ("e2a08522a7c16d5d3237b9e56ff1721ea60e8438336842aa4a25bfe60a76f59c", "f53c2f42cce1470e7f0044222e5a551ce91a9788672b5764729df9819d5a79b0");
         assert_eq!(rm(&[a, b]).unwrap(), format!("{a}\n{b}"));
         assert_eq!(rm(&["missing"]).unwrap_err(), "Error response from daemon: No such container: missing");
+        // With a context chosen, `--context <name>` is the first argument of every command, logs included.
+        set_connection("docker", "work");
+        let _ = (run(&["ps"]), query(&["info"]), logs("x"), connections());
+        // A name picked under Podman (Auto now finding Docker) is not passed: it would aim every command at nothing.
+        set_connection("podman", "elsewhere");
+        let _ = run(&["version"]);
+        set_connection("", "");
         let calls = std::fs::read_to_string(log).unwrap();
+        assert!(calls.contains("--context work ps\n") && calls.contains("--context work info\n") && calls.contains("--context work logs --tail 500 -t x\n"), "{calls}");
+        assert!(calls.contains("\ncontext ls --format {{json .}}\n") && !calls.contains("--context work context"), "the list is read without the flag: {calls}");
+        assert!(calls.contains("\nversion\n") && !calls.contains("elsewhere"), "another engine's connection is ignored: {calls}");
+        assert_eq!(calls.matches("system df -v --format {{json .}}\n").count(), 1, "the reuse made no second df: {calls}");
         assert!(calls.contains(&format!("rm -f -v {a} {b}\n")) && calls.contains("rm -f -v missing\n"), "{calls}");
     }
 
@@ -907,6 +1089,9 @@ mod fake_engine {
         assert_eq!(parse_stats(&json(&["stats", "--no-stream", "--format", "json"]).unwrap())[0].id, "6f2715e9e867");
         // nerdctl exits 0 with empty stdout for `rm -f` of a missing container: that is reported, not shown as done.
         assert_eq!(run(&["rm", "-f", "-v", "missing"]).unwrap_err(), "Nothing was removed: the container is already gone");
+        set_connection("docker", "work");
+        assert_eq!((query(&["--version"]).is_ok(), connection()), (true, String::new()), "nerdctl ignores the setting: the call with no flag has a fixture");
+        set_connection("", "");
     }
 
     #[test]
@@ -925,6 +1110,9 @@ mod fake_engine {
         assert_eq!(json(&["info", "--format", "json"]).unwrap()["host"]["cpus"], 24);
         assert_eq!(rows(&["system", "df", "--format", "json"]).len(), 3);
         assert!(logs(s(web, "Id")).unwrap().ends_with("hello\n2026-12-19T20:42:59.542783000+02:00 oops"));
+        // 5.8 has no JSON for `df -v`: the first try fails (no fixture here) and the text report is read instead.
+        let v = volumes_with_usage(json(&["volume", "ls", "--format", "json"]).unwrap(), None);
+        assert_eq!((v[0]["UsedSize"].as_u64(), v[0]["UsedBy"].as_u64()), (Some(1_050_000), Some(1)));
         assert!(json(&["volume", "inspect", "x"]).unwrap_err().contains("no fixture"), "unknown calls fail loudly");
     }
 }

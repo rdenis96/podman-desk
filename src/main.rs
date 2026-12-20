@@ -10,7 +10,7 @@ use views::*;
 use crate::i18n::{t, tf};
 use serde_json::Value;
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     sync::mpsc::{channel, Receiver, Sender},
     time::{Duration, Instant},
 };
@@ -36,10 +36,14 @@ struct Settings {
     path: String,
     /// "auto" (the OS language), "en" or a code from `i18n::LANGS`.
     lang: String,
+    /// Docker context or Podman connection every command is aimed at; empty means the engine's own default.
+    connection: String,
+    /// The engine `connection` was picked for (its CLI name).
+    conn_engine: String,
 }
 
 impl Default for Settings {
-    fn default() -> Self { Self { check_updates: true, theme: egui::ThemePreference::System, refresh: 3, zoom: 1.0, engine: "auto".into(), path: String::new(), lang: "auto".into() } }
+    fn default() -> Self { Self { check_updates: true, theme: egui::ThemePreference::System, refresh: 3, zoom: 1.0, engine: "auto".into(), path: String::new(), lang: "auto".into(), connection: String::new(), conn_engine: String::new() } }
 }
 
 impl Settings {
@@ -80,13 +84,15 @@ impl Settings {
             engine: v["engine"].as_str().filter(|e| Engine::from_name(e).is_some()).unwrap_or("auto").to_string(),
             path: v["path"].as_str().unwrap_or("").to_string(),
             lang: v["lang"].as_str().filter(|l| *l == "en" || i18n::LANGS.iter().any(|x| x.0 == *l)).unwrap_or("auto").to_string(),
+            connection: v["connection"].as_str().unwrap_or("").to_string(),
+            conn_engine: v["conn_engine"].as_str().unwrap_or("").to_string(),
         }
     }
 
     fn save(&self) {
         if let Some(p) = Self::path() {
             let _ = std::fs::create_dir_all(p.parent().unwrap());
-            let _ = std::fs::write(p, serde_json::json!({ "theme": theme_name(self.theme), "refresh": self.refresh, "zoom": self.zoom, "engine": self.engine, "path": self.path, "check_updates": self.check_updates, "lang": self.lang }).to_string());
+            let _ = std::fs::write(p, serde_json::json!({ "theme": theme_name(self.theme), "refresh": self.refresh, "zoom": self.zoom, "engine": self.engine, "path": self.path, "check_updates": self.check_updates, "lang": self.lang, "connection": self.connection, "conn_engine": self.conn_engine }).to_string());
         }
     }
 }
@@ -105,14 +111,17 @@ fn tab_name(tab: Tab) -> &'static str {
 }
 
 enum Msg {
-    Data(Tab, Result<Value, String>),
-    Stats(Result<Vec<Stat>, String>),
+    /// Generation (see `App::generation`), tab, result, and whether more for this fetch follows (volume sizes).
+    Data(u64, Tab, Result<Value, String>, bool),
+    Stats(u64, Result<Vec<Stat>, String>),
     Update(Result<podman::Update, String>),
     Upgrading(String),
     Upgraded(Result<String, String>),
     Done(Result<String, String>),
     Text(String, Result<String, String>),
     Engine(Engine),
+    /// The engine they were listed for, and the list.
+    Conns(Engine, Result<Vec<podman::Conn>, String>),
     WslStopped(Result<String, String>),
 }
 
@@ -186,6 +195,12 @@ struct App {
     wsl_stopped: Option<String>,
     /// While Update runs: the latest line of its output, shown in the banner.
     upgrading: Option<String>,
+    /// Ids of the ticked containers. Only the visible ones are acted on; a refresh drops ids that no longer exist.
+    selected: HashSet<String>,
+    /// Bumped on every engine or connection switch, so lists and stats fetched before it are dropped.
+    generation: u64,
+    /// The engine's contexts / connections for the Settings row; None while loading.
+    conns: Option<Result<Vec<podman::Conn>, String>>,
 }
 
 fn new_machine_form() -> (podman::NewMachine, String) {
@@ -251,16 +266,20 @@ impl App {
             tab: Tab::Containers, data: HashMap::new(), filter: String::new(), state_filter: StateFilter::default(), tx, rx,
             last_fetch: Instant::now(), force: true, fetching: false, stats_fetching: false, last_stats: Instant::now(), stats: Stats::new(), hist: VecDeque::new(), busy: 0, status: None,
             offline: None, viewer: None, confirm: None, rename: None, run: None, machine: None, ask: None,
-            path_edit: cfg.path.clone(), cfg, detecting: false, update_checked: false, wsl_stopped: None, upgrading: None,
+            path_edit: cfg.path.clone(), cfg, detecting: false, update_checked: false, wsl_stopped: None, upgrading: None, conns: None, selected: HashSet::new(), generation: 0,
         };
         app.pick_engine(&cc.egui_ctx);
         app
     }
 
     /// Applies the engine and path settings: an explicit engine at once, Auto in the background.
-    /// Clears everything the old engine showed. An in-flight fetch from the old engine may still land once (tolerated).
+    /// Clears everything the old engine showed; fetches still in flight from it are dropped on arrival (`generation`).
     fn pick_engine(&mut self, ctx: &egui::Context) {
+        self.generation += 1;
         podman::set_binary(&self.cfg.path);
+        podman::set_connection(&self.cfg.conn_engine, &self.cfg.connection);
+        self.conns = None;
+        self.selected.clear();
         self.data.clear();
         self.stats.clear();
         self.hist.clear();
@@ -268,7 +287,7 @@ impl App {
         (self.force, self.fetching, self.stats_fetching) = (true, false, false);
         self.wsl_stopped = None;
         match Engine::from_name(&self.cfg.engine) {
-            Some(e) => { podman::set_engine(e); podman::keep_wsl_alive(); self.detecting = false; self.check_update(ctx); }
+            Some(e) => { podman::set_engine(e); podman::keep_wsl_alive(); self.detecting = false; self.check_update(ctx); self.fetch_conns(ctx); }
             None => {
                 self.detecting = true;
                 let (tx, ctx) = (self.tx.clone(), ctx.clone());
@@ -278,6 +297,17 @@ impl App {
                 });
             }
         }
+    }
+
+    /// Lists the engine's contexts / connections for Settings; only while that page is open, and never for nerdctl.
+    fn fetch_conns(&mut self, ctx: &egui::Context) {
+        if self.tab != Tab::Settings || self.detecting || engine() == Engine::Nerdctl { return; }
+        self.conns = None;
+        let (tx, ctx, e) = (self.tx.clone(), ctx.clone(), engine());
+        std::thread::spawn(move || {
+            let _ = tx.send(Msg::Conns(e, podman::connections()));
+            ctx.request_repaint();
+        });
     }
 
     /// Once per launch, after the engine is known, off the UI thread; failures (offline, rate limit) are silent.
@@ -291,15 +321,24 @@ impl App {
         });
     }
 
-    fn fetch(&mut self, ctx: &egui::Context) {
+    /// `full`: the tab was just opened or Refresh was pressed, so volume sizes are read again; a timed poll keeps the ones it has.
+    fn fetch(&mut self, ctx: &egui::Context, full: bool) {
         self.fetching = true;
         self.last_fetch = Instant::now();
-        let (tab, tx, ctx) = (self.tab, self.tx.clone(), ctx.clone());
+        let prev = if self.tab == Tab::Volumes { self.data.get(&Tab::Volumes).cloned() } else { None };
+        let (tab, tx, ctx, generation) = (self.tab, self.tx.clone(), ctx.clone(), self.generation);
         std::thread::spawn(move || {
             let r = match tab {
                 Tab::Containers => podman::json(&["ps", "-a", "--format", "json"]),
                 Tab::Images => podman::json(&["images", "--format", "json"]),
-                Tab::Volumes => podman::json(&["volume", "ls", "--format", "json"]),
+                Tab::Volumes => podman::json(&["volume", "ls", "--format", "json"]).map(|rows| {
+                    let carried = podman::volumes_with_usage(rows.clone(), Some(prev.as_ref().unwrap_or(&Value::Null)));
+                    if !full { return carried; }
+                    // The list now with the sizes it had; df can take long on a big store, so fresh sizes follow.
+                    let _ = tx.send(Msg::Data(generation, tab, Ok(carried), true));
+                    ctx.request_repaint();
+                    podman::volumes_with_usage(rows, None)
+                }),
                 Tab::Networks => podman::json(&["network", "ls", "--format", "json"]),
                 Tab::Pods => podman::json(&["pod", "ps", "--format", "json"]),
                 Tab::Machines => podman::json(&["machine", "list", "--format", "json"]),
@@ -311,7 +350,7 @@ impl App {
                 })(),
                 Tab::Settings => Ok(Value::Null),
             };
-            let _ = tx.send(Msg::Data(tab, r));
+            let _ = tx.send(Msg::Data(generation, tab, r, false));
             ctx.request_repaint();
         });
     }
@@ -319,10 +358,10 @@ impl App {
     fn fetch_stats(&mut self, ctx: &egui::Context) {
         self.stats_fetching = true;
         self.last_stats = Instant::now();
-        let (tx, ctx) = (self.tx.clone(), ctx.clone());
+        let (tx, ctx, generation) = (self.tx.clone(), ctx.clone(), self.generation);
         std::thread::spawn(move || {
             let r = podman::json(&["stats", "--no-stream", "--format", "json"]).map(|v| podman::parse_stats(&v));
-            let _ = tx.send(Msg::Stats(r));
+            let _ = tx.send(Msg::Stats(generation, r));
             ctx.request_repaint();
         });
     }
@@ -370,15 +409,21 @@ impl App {
     fn drain(&mut self, ctx: &egui::Context) {
         while let Ok(m) = self.rx.try_recv() {
             match m {
-                Msg::Data(tab, r) => {
-                    self.fetching = false;
+                Msg::Data(generation, tab, r, more) => {
+                    if !more { self.fetching = false; }
+                    if generation != self.generation { continue; } // from before an engine or connection switch
                     match r {
-                        Ok(v) => { self.offline = None; self.data.insert(tab, v); }
+                        Ok(v) => {
+                            self.offline = None;
+                            if tab == Tab::Containers { prune_selection(&mut self.selected, &v); }
+                            self.data.insert(tab, v);
+                        }
                         Err(e) => self.offline = Some(e),
                     }
                 }
-                Msg::Stats(r) => {
+                Msg::Stats(generation, r) => {
                     self.stats_fetching = false;
+                    if generation != self.generation { continue; }
                     // podman errors when nothing runs; that just means no numbers.
                     self.stats = r.unwrap_or_default().into_iter().map(|s| (s.id.clone(), s)).collect();
                     let t = totals(self.stats.values());
@@ -411,7 +456,9 @@ impl App {
                     self.detecting = false;
                     self.force = true;
                     self.check_update(ctx);
+                    self.fetch_conns(ctx);
                 }
+                Msg::Conns(e, r) => if e == engine() { self.conns = Some(r); },
                 Msg::Text(title, r) => {
                     if let Some(v) = self.viewer.as_mut().filter(|v| v.title == title) {
                         v.text = r.unwrap_or_else(|e| e);
@@ -431,6 +478,8 @@ impl App {
             // The log window's box only when that window is the one on top; otherwise the list filter.
             ctx.memory_mut(|m| m.request_focus(egui::Id::unique(if self.viewer.is_some() && is("viewer") { "viewer-find" } else { "filter" })));
         }
+        // With no window open, Esc ends a selection.
+        if top.is_none() && !self.selected.is_empty() && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) { self.selected.clear(); }
         // Esc closes the window on top, one per press.
         if top.is_some() && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
             if is("confirm") { self.confirm = None; }
@@ -479,8 +528,9 @@ impl eframe::App for App {
         let focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
         let due = self.cfg.refresh > 0 && focused && self.last_fetch.elapsed() >= Duration::from_secs(self.cfg.refresh);
         if self.tab != Tab::Settings && !self.detecting && self.wsl_stopped.is_none() && !self.fetching && (self.force || due || !self.data.contains_key(&self.tab)) {
+            let full = self.force || !self.data.contains_key(&self.tab);
             self.force = false;
-            self.fetch(&ctx);
+            self.fetch(&ctx, full);
             // The footer totals live on every tab, but only Containers and System need them fresh.
             let hot = matches!(self.tab, Tab::Containers | Tab::System);
             if !self.stats_fetching && (hot || self.last_stats.elapsed() >= Duration::from_secs(15)) { self.fetch_stats(&ctx); }
@@ -549,6 +599,8 @@ impl eframe::App for App {
                         cell(ui, t("running"), tot.n.to_string());
                     }
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        let conn = podman::connection();
+                        if !conn.is_empty() { ui.label(RichText::new(tf!("Connection: {name}", name = conn)).color(accent(dark))).on_hover_text(t("Every command goes to this connection; change it in Settings")); }
                         if self.busy > 0 { ui.spinner(); ui.label(t("Working…")); }
                         match &self.status {
                             Some((ok, m, _)) => {
@@ -663,9 +715,13 @@ impl eframe::App for App {
             }
             if self.offline.is_some() { return; } // do not show stale rows under the error banner
             if self.tab == Tab::Containers && !rows.is_empty() { pills(ui, rows, &mut self.state_filter); }
+            if self.tab == Tab::Containers && !self.selected.is_empty() {
+                let todo = bulk_targets(rows, &f, self.state_filter, &self.selected);
+                bulk_bar(ui, &todo, &mut self.selected, &mut act);
+            }
             egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| match self.tab {
                 Tab::Settings => {}
-                Tab::Containers => containers(ui, rows, &f, self.state_filter, &self.stats, &mut act),
+                Tab::Containers => containers(ui, rows, &f, self.state_filter, &self.stats, &mut self.selected, &mut act),
                 Tab::Images => images(ui, rows, &f, &mut act),
                 Tab::Volumes => volumes(ui, rows, &f, &mut act),
                 Tab::Networks => networks(ui, rows, &f, &mut act),
@@ -693,7 +749,7 @@ impl eframe::App for App {
         self.dialogs(&ctx);
         if let Some(a) = act { self.apply(&ctx, a); }
         if let Some(p) = toggle_theme { self.cfg.theme = p; apply_theme(&ctx, p); self.cfg.save(); }
-        if let Some(t) = switch { self.tab = t; self.filter.clear(); self.force = true; self.fetching = false; }
+        if let Some(t) = switch { self.tab = t; self.filter.clear(); self.force = true; self.fetching = false; self.fetch_conns(&ctx); }
     }
 }
 
@@ -704,6 +760,7 @@ impl App {
         let mut reset = false;
         let mut test = false;
         let mut repick = false;
+        let mut refetch = false;
         let mut set_theme: Option<egui::ThemePreference> = None;
         let mut set_zoom: Option<f32> = None;
 
@@ -760,6 +817,7 @@ impl App {
                         // A path belongs to one engine, so an explicit switch drops it.
                         self.cfg.engine = key.into();
                         self.cfg.path.clear();
+                        self.cfg.connection.clear(); // a context or connection belongs to one engine too
                         self.path_edit.clear();
                         changed = true;
                         repick = true;
@@ -780,6 +838,34 @@ impl App {
                 }
                 if action(ui, t("Test"), &tf!("Run {cli} --version", cli = cli), Tone::Neutral) { test = true; }
             });
+            if engine() != Engine::Nerdctl {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(t("Connection"));
+                    match &self.conns {
+                        None => { ui.label(RichText::new(t("Loading…")).weak()); }
+                        Some(Err(e)) => { ui.label(RichText::new(tf!("Could not list connections: {error}", error = e.lines().next().unwrap_or(""))).color(RED)); }
+                        Some(Ok(list)) => {
+                            if list.is_empty() && self.cfg.connection.is_empty() { ui.label(RichText::new(t("No connections found")).weak()); }
+                            for c in list {
+                                // The engine's own default is stored as "" so no flag is passed at all.
+                                let on = if self.cfg.connection.is_empty() { c.default } else { c.name == self.cfg.connection };
+                                if ui.selectable_label(on, &c.name).clicked() && !on {
+                                    self.cfg.connection = if c.default { String::new() } else { c.name.clone() };
+                                    self.cfg.conn_engine = engine().cli().into();
+                                    changed = true;
+                                    repick = true;
+                                }
+                            }
+                            // A stored name the engine no longer lists stays selected, so Tender never quietly moves to another host.
+                            if !self.cfg.connection.is_empty() && !list.iter().any(|c| c.name == self.cfg.connection) {
+                                let _ = ui.selectable_label(true, tf!("{name} (missing)", name = self.cfg.connection));
+                            }
+                        }
+                    }
+                    if action(ui, t("Refresh"), t("Reload the list"), Tone::Neutral) { refetch = true; }
+                });
+                ui.label(RichText::new(t("Every command Tender runs goes to this one. The engine's own default is never changed.")).weak().small());
+            }
             let exe = if cfg!(windows) { format!("{cli}.exe") } else { cli.to_string() };
             let needs = match engine() {
                 Engine::Podman => t("Tender only needs the Podman CLI; the Podman Desktop app is not required."),
@@ -811,6 +897,7 @@ impl App {
         if let Some(z) = set_zoom { self.cfg.zoom = z; ctx.set_zoom_factor(z); changed = true; }
         if changed { self.cfg.save(); }
         if repick { self.pick_engine(&ctx); }
+        if refetch { self.fetch_conns(&ctx); }
         if test { self.exec(&ctx, vec!["--version".into()], String::new()); }
     }
 }
@@ -1010,6 +1097,12 @@ mod tests {
         assert_eq!((theme("{}"), theme("null"), theme(r#"{"theme":7,"dark":"yes"}"#), theme(r#"{"theme":"blue"}"#)), (System, System, System, System));
         assert_eq!(theme(r#"{"theme":"blue","dark":false}"#), Light);
         for p in [System, Dark, Light] { assert_eq!(theme(&format!(r#"{{"theme":"{}"}}"#, theme_name(p))), p); }
+    }
+
+    #[test]
+    fn settings_connection_defaults_to_the_engines_own() {
+        let conn = |j: &str| Settings::from_json(&serde_json::from_str(j).unwrap()).connection;
+        assert_eq!((conn(r#"{"connection":"work"}"#), conn("{}"), conn("null"), conn(r#"{"connection":7}"#)), ("work".into(), "".into(), "".into(), "".into()));
     }
 
     #[test]

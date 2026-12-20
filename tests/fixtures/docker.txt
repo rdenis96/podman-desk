@@ -127,3 +127,7 @@ Error response from daemon: No such container: missing
 > rm -f -v e2a08522a7c16d5d3237b9e56ff1721ea60e8438336842aa4a25bfe60a76f59c f53c2f42cce1470e7f0044222e5a551ce91a9788672b5764729df9819d5a79b0
 e2a08522a7c16d5d3237b9e56ff1721ea60e8438336842aa4a25bfe60a76f59c
 f53c2f42cce1470e7f0044222e5a551ce91a9788672b5764729df9819d5a79b0
+> system df -v --format {{json .}}
+{"Images":[],"Containers":[],"Volumes":[{"Availability":"N/A","Driver":"local","Group":"N/A","Labels":"","Links":"0","Mountpoint":"/var/lib/docker/volumes/demo-tender-vol/_data","Name":"demo-tender-vol","Scope":"local","Size":"3MB","Status":"N/A"},{"Availability":"N/A","Driver":"local","Group":"N/A","Labels":"","Links":"0","Mountpoint":"/var/lib/docker/volumes/demo-tender-empty/_data","Name":"demo-tender-empty","Scope":"local","Size":"0B","Status":"N/A"}],"BuildCache":[]}
+> context ls --format {{json .}}
+{"Current":true,"Description":"Current DOCKER_HOST based configuration","DockerEndpoint":"unix:///var/run/docker.sock","Error":"","Name":"default"}
