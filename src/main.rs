@@ -137,7 +137,8 @@ enum Act {
 #[derive(Clone, Copy, PartialEq)]
 enum Ask { Pull, Volume, Network }
 
-struct RenameForm { id: String, old: String, text: String, /// Rename was pressed once: from then on the problem, if any, is shown.
+struct RenameForm { id: String, old: String, text: String, /// Focus the field once, when the window opens.
+    focus: bool, /// Rename was pressed once: from then on the problem, if any, is shown.
     tried: bool }
 
 struct Viewer { title: String, text: String, logs_of: Option<String>, follow: bool, find: String, last: Instant, loading: bool }
@@ -455,7 +456,7 @@ impl App {
                     ctx.request_repaint();
                 });
             }
-            Act::Rename(id, old) => self.rename = Some(RenameForm { id, text: old.clone(), old, tried: false }),
+            Act::Rename(id, old) => self.rename = Some(RenameForm { id, text: old.clone(), old, tried: false, focus: true }),
             Act::Ask(kind) => self.ask = Some((kind, String::new())),
             Act::NewMachine => self.machine = Some(new_machine_form()),
             Act::Run(image) => self.run = Some(RunForm { image, ..Default::default() }),
@@ -834,10 +835,13 @@ impl App {
         if let Some(f) = self.rename.as_mut() {
             let (mut open, mut go, mut cancel) = (true, false, false);
             egui::Window::new(t("Rename container")).id(egui::Id::unique("rename")).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).open(&mut open).show(ctx, |ui| {
-                ui.add(egui::TextEdit::singleline(&mut f.text).desired_width(320.0)).request_focus();
+                let field = ui.add(egui::TextEdit::singleline(&mut f.text).desired_width(320.0));
+                if std::mem::take(&mut f.focus) { field.request_focus(); }
+                // Enter only counts when typed in this field, not in another window's.
+                let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 if f.tried && let Some(p) = rename_problem(&f.old, &f.text) { ui.label(RichText::new(p).color(RED)); }
                 ui.horizontal(|ui| {
-                    go = action(ui, t("Rename"), t("Rename the container"), Tone::Primary) || ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    go = action(ui, t("Rename"), t("Rename the container"), Tone::Primary) || enter;
                     if action(ui, t("Cancel"), t("Close without doing anything"), Tone::Neutral) { cancel = true; }
                 });
             });
