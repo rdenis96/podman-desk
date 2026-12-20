@@ -95,7 +95,7 @@ mod tests {
     #[ignore]
     fn texts_to_translate() {
         let mut seen = std::collections::BTreeSet::new();
-        for f in ["main.rs", "views.rs", "podman.rs", "tray.rs"] {
+        for f in ["main.rs", "views.rs", "podman.rs", "tray.rs", "login.rs"] {
             let src = std::fs::read_to_string(format!("{}/src/{f}", env!("CARGO_MANIFEST_DIR"))).unwrap();
             for open in ["t(\"", "tf!(\""] {
                 for (i, _) in src.match_indices(open) {

@@ -704,7 +704,7 @@ mod tests {
         let mut fonts = Fonts::new(TextOptions::default(), FontDefinitions::default());
         let have = fonts.with_pixels_per_point(1.0).characters(&FontFamily::Proportional).clone();
         let mut missing = vec![];
-        for f in ["main.rs", "views.rs", "podman.rs", "tray.rs"] {
+        for f in ["main.rs", "views.rs", "podman.rs", "tray.rs", "login.rs"] {
             let src = std::fs::read_to_string(format!("{}/src/{f}", env!("CARGO_MANIFEST_DIR"))).unwrap();
             for line in src.lines().take_while(|l| !l.starts_with("#[cfg(test)]")) {
                 let (mut in_str, mut prev) = (false, ' ');

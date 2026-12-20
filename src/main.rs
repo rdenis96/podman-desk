@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod docker;
 mod i18n;
+mod login;
 mod podman;
 mod tray;
 mod views;
@@ -41,10 +42,12 @@ struct Settings {
     connection: String,
     /// The engine `connection` was picked for (its CLI name).
     conn_engine: String,
+    /// Start Tender at sign-in. The real state is read back when Settings opens; this is what was last set.
+    launch_at_login: bool,
 }
 
 impl Default for Settings {
-    fn default() -> Self { Self { check_updates: true, theme: egui::ThemePreference::System, refresh: 3, zoom: 1.0, engine: "auto".into(), path: String::new(), lang: "auto".into(), connection: String::new(), conn_engine: String::new() } }
+    fn default() -> Self { Self { check_updates: true, theme: egui::ThemePreference::System, refresh: 3, zoom: 1.0, engine: "auto".into(), path: String::new(), lang: "auto".into(), connection: String::new(), conn_engine: String::new(), launch_at_login: false } }
 }
 
 impl Settings {
@@ -87,13 +90,14 @@ impl Settings {
             lang: v["lang"].as_str().filter(|l| *l == "en" || i18n::LANGS.iter().any(|x| x.0 == *l)).unwrap_or("auto").to_string(),
             connection: v["connection"].as_str().unwrap_or("").to_string(),
             conn_engine: v["conn_engine"].as_str().unwrap_or("").to_string(),
+            launch_at_login: v["launch_at_login"].as_bool().unwrap_or(d.launch_at_login),
         }
     }
 
     fn save(&self) {
         if let Some(p) = Self::path() {
             let _ = std::fs::create_dir_all(p.parent().unwrap());
-            let _ = std::fs::write(p, serde_json::json!({ "theme": theme_name(self.theme), "refresh": self.refresh, "zoom": self.zoom, "engine": self.engine, "path": self.path, "check_updates": self.check_updates, "lang": self.lang, "connection": self.connection, "conn_engine": self.conn_engine }).to_string());
+            let _ = std::fs::write(p, serde_json::json!({ "theme": theme_name(self.theme), "refresh": self.refresh, "zoom": self.zoom, "engine": self.engine, "path": self.path, "check_updates": self.check_updates, "lang": self.lang, "connection": self.connection, "conn_engine": self.conn_engine, "launch_at_login": self.launch_at_login }).to_string());
         }
     }
 }
@@ -225,6 +229,8 @@ struct App {
     tray: Option<tray::Tray>,
     tray_rx: Receiver<tray::Cmd>,
     tray_tip: String,
+    /// Whether Tender starts at login, read from the system each time Settings opens.
+    login_on: bool,
     /// Quit was chosen in the tray menu: the close that follows must not hide the window again.
     quitting: bool,
 }
@@ -299,7 +305,7 @@ impl App {
             tab: Tab::Containers, data: HashMap::new(), filter: String::new(), state_filter: StateFilter::default(), tx, rx,
             last_fetch: Instant::now(), force: true, fetching: false, stats_fetching: false, last_stats: Instant::now(), stats: Stats::new(), hist: VecDeque::new(), busy: 0, status: None,
             offline: None, viewer: None, confirm: None, rename: None, run: None, machine: None, ask: None,
-            path_edit: cfg.path.clone(), cfg, detecting: false, update_checked: false, wsl_stopped: None, upgrading: None, conns: None, selected: HashSet::new(), generation: 0, pending: vec![], settling: HashSet::new(), released: HashSet::new(), tray, tray_rx, tray_tip: String::new(), quitting: false,
+            path_edit: cfg.path.clone(), cfg, detecting: false, update_checked: false, wsl_stopped: None, upgrading: None, conns: None, selected: HashSet::new(), generation: 0, pending: vec![], settling: HashSet::new(), released: HashSet::new(), tray, tray_rx, tray_tip: String::new(), login_on: false, quitting: false,
         };
         app.pick_engine(&cc.egui_ctx);
         app
@@ -332,6 +338,12 @@ impl App {
                 });
             }
         }
+    }
+
+    /// Makes the saved setting match what the system really has.
+    fn read_login(&mut self) {
+        self.login_on = login::is_enabled();
+        if self.cfg.launch_at_login != self.login_on { self.cfg.launch_at_login = self.login_on; self.cfg.save(); }
     }
 
     /// Lists the engine's contexts / connections for Settings; only while that page is open, and never for nerdctl.
@@ -865,7 +877,7 @@ impl eframe::App for App {
         self.dialogs(&ctx);
         if let Some(a) = act { self.apply(&ctx, a); }
         if let Some(p) = toggle_theme { self.cfg.theme = p; apply_theme(&ctx, p); self.cfg.save(); }
-        if let Some(t) = switch { self.tab = t; self.filter.clear(); self.force = true; self.fetching = false; self.fetch_conns(&ctx); }
+        if let Some(t) = switch { self.tab = t; self.filter.clear(); self.force = true; self.fetching = false; self.fetch_conns(&ctx); if t == Tab::Settings { self.read_login(); } }
     }
 }
 
@@ -908,6 +920,19 @@ impl App {
                 });
             }
         });
+
+        if cfg!(any(windows, target_os = "macos")) {
+            section(ui, t("Startup"), |ui| {
+                let mut on = self.login_on;
+                if ui.checkbox(&mut on, t("Start Tender when I sign in")).changed() {
+                    match login::set(on) {
+                        Ok(()) => { self.login_on = on; self.cfg.launch_at_login = on; changed = true; }
+                        Err(e) => self.status = Some((false, e, Instant::now())),
+                    }
+                }
+                ui.label(RichText::new(if cfg!(windows) { t("Adds Tender to the programs Windows starts when you sign in. Turn it off here to remove it.") } else { t("Adds a launch agent in your Library folder. Turn it off here to remove it.") }).weak().small());
+            });
+        }
 
         section(ui, t("Updates"), |ui| {
             ui.horizontal(|ui| {
@@ -1001,6 +1026,7 @@ impl App {
         });
 
         if reset {
+            if self.login_on && let Err(e) = login::set(false) { self.status = Some((false, e, Instant::now())); } else { self.login_on = false; }
             self.cfg = Settings::default();
             i18n::set(&self.cfg.lang);
             self.path_edit.clear();
@@ -1219,6 +1245,12 @@ mod tests {
     fn settings_connection_defaults_to_the_engines_own() {
         let conn = |j: &str| Settings::from_json(&serde_json::from_str(j).unwrap()).connection;
         assert_eq!((conn(r#"{"connection":"work"}"#), conn("{}"), conn("null"), conn(r#"{"connection":7}"#)), ("work".into(), "".into(), "".into(), "".into()));
+    }
+
+    #[test]
+    fn settings_launch_at_login_is_off_unless_saved_on() {
+        let on = |j: &str| Settings::from_json(&serde_json::from_str(j).unwrap()).launch_at_login;
+        assert_eq!((on(r#"{"launch_at_login":true}"#), on("{}"), on("null"), on(r#"{"launch_at_login":"yes"}"#), on(r#"{"launch_at_login":false}"#)), (true, false, false, false, false));
     }
 
     #[test]
