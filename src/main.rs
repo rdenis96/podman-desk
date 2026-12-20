@@ -614,7 +614,11 @@ impl eframe::App for App {
         }
         if let Some(tray) = &self.tray {
             let total = self.data.get(&Tab::Containers).and_then(Value::as_array).map_or(0, Vec::len);
-            let tip = tf!("Tender · {running} of {total} running", running = running_ids(self.data.get(&Tab::Containers)).len(), total = total);
+            // A container in its Undo window is already gone as far as the user is concerned.
+            let hidden = self.hidden();
+            let running = running_ids(self.data.get(&Tab::Containers)).into_iter().filter(|id| !hidden.contains(&format!("c:{id}"))).count();
+            let total = total - self.data.get(&Tab::Containers).and_then(Value::as_array).into_iter().flatten().filter(|c| hidden.contains(&format!("c:{}", s(c, "Id")))).count();
+            let tip = tf!("Tender · {running} of {total} running", running = running, total = total);
             if tip != self.tray_tip { tray.set_tooltip(&tip); self.tray_tip = tip; }
         }
         let now = Instant::now();

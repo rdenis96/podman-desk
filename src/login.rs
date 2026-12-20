@@ -35,12 +35,18 @@ fn reg(args: Vec<String>) -> Result<std::process::Output, String> {
 
 fn agent_file() -> Option<PathBuf> { std::env::var("HOME").ok().map(|h| plist_path(&h)) }
 
-/// Whether Tender really starts at login right now: asks the registry / looks for the file, never trusts the saved setting.
+/// Whether Tender really starts at login right now: asks the registry / reads the file, never trusts the saved setting.
+/// An entry left by a moved or older copy does not count: it would start something else, or nothing.
 pub fn is_enabled() -> bool {
-    if cfg!(windows) { reg(query_args()).is_ok_and(|o| o.status.success()) }
-    else if cfg!(target_os = "macos") { agent_file().is_some_and(|p| p.exists()) }
+    let Ok(exe) = std::env::current_exe() else { return false };
+    let exe = exe.to_string_lossy();
+    if cfg!(windows) { reg(query_args()).is_ok_and(|o| o.status.success() && points_at(&String::from_utf8_lossy(&o.stdout), &exe)) }
+    else if cfg!(target_os = "macos") { agent_file().and_then(|p| std::fs::read_to_string(p).ok()).is_some_and(|t| t.contains(&plist(&exe))) }
     else { false }
 }
+
+/// Whether `reg query` output holds exactly this exe, quoted as `add_args` writes it (Windows paths ignore case).
+fn points_at(query: &str, exe: &str) -> bool { query.to_lowercase().contains(&format!("\"{exe}\"").to_lowercase()) }
 
 /// Turns launch at login on or off; the error is the text to show.
 pub fn set(on: bool) -> Result<(), String> {
@@ -65,6 +71,14 @@ pub fn set(on: bool) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_login_entry_counts_only_when_it_starts_this_exe() {
+        let out = "\r\nHKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\r\n    Tender    REG_SZ    \"C:\\Apps\\Tender\\tender.exe\"\r\n";
+        assert!(points_at(out, r"c:\apps\tender\tender.exe"));
+        assert!(!points_at(out, r"E:\Projects\podman-desk\target\release\tender.exe"), "a moved copy");
+        assert!(!points_at(out, r"C:\Apps\Tender\tender"), "a prefix is not the same exe");
+    }
 
     #[test]
     fn registry_commands_target_the_run_value() {
