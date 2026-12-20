@@ -10,7 +10,7 @@ use views::*;
 use crate::i18n::{t, tf};
 use serde_json::Value;
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     sync::mpsc::{channel, Receiver, Sender},
     time::{Duration, Instant},
 };
@@ -191,6 +191,8 @@ struct App {
     wsl_stopped: Option<String>,
     /// While Update runs: the latest line of its output, shown in the banner.
     upgrading: Option<String>,
+    /// Ids of the ticked containers. Only the visible ones are acted on; a refresh drops ids that no longer exist.
+    selected: HashSet<String>,
     /// The engine's contexts / connections for the Settings row; None while loading.
     conns: Option<Result<Vec<podman::Conn>, String>>,
 }
@@ -258,7 +260,7 @@ impl App {
             tab: Tab::Containers, data: HashMap::new(), filter: String::new(), state_filter: StateFilter::default(), tx, rx,
             last_fetch: Instant::now(), force: true, fetching: false, stats_fetching: false, last_stats: Instant::now(), stats: Stats::new(), hist: VecDeque::new(), busy: 0, status: None,
             offline: None, viewer: None, confirm: None, rename: None, run: None, machine: None, ask: None,
-            path_edit: cfg.path.clone(), cfg, detecting: false, update_checked: false, wsl_stopped: None, upgrading: None, conns: None,
+            path_edit: cfg.path.clone(), cfg, detecting: false, update_checked: false, wsl_stopped: None, upgrading: None, conns: None, selected: HashSet::new(),
         };
         app.pick_engine(&cc.egui_ctx);
         app
@@ -270,6 +272,7 @@ impl App {
         podman::set_binary(&self.cfg.path);
         podman::set_connection(&self.cfg.connection);
         self.conns = None;
+        self.selected.clear();
         self.data.clear();
         self.stats.clear();
         self.hist.clear();
@@ -395,7 +398,11 @@ impl App {
                 Msg::Data(tab, r) => {
                     self.fetching = false;
                     match r {
-                        Ok(v) => { self.offline = None; self.data.insert(tab, v); }
+                        Ok(v) => {
+                            self.offline = None;
+                            if tab == Tab::Containers { prune_selection(&mut self.selected, &v); }
+                            self.data.insert(tab, v);
+                        }
                         Err(e) => self.offline = Some(e),
                     }
                 }
@@ -455,6 +462,8 @@ impl App {
             // The log window's box only when that window is the one on top; otherwise the list filter.
             ctx.memory_mut(|m| m.request_focus(egui::Id::unique(if self.viewer.is_some() && is("viewer") { "viewer-find" } else { "filter" })));
         }
+        // With no window open, Esc ends a selection.
+        if top.is_none() && !self.selected.is_empty() && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) { self.selected.clear(); }
         // Esc closes the window on top, one per press.
         if top.is_some() && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
             if is("confirm") { self.confirm = None; }
@@ -690,9 +699,13 @@ impl eframe::App for App {
             }
             if self.offline.is_some() { return; } // do not show stale rows under the error banner
             if self.tab == Tab::Containers && !rows.is_empty() { pills(ui, rows, &mut self.state_filter); }
+            if self.tab == Tab::Containers && !self.selected.is_empty() {
+                let todo = bulk_targets(rows, &f, self.state_filter, &self.selected);
+                bulk_bar(ui, &todo, &mut self.selected, &mut act);
+            }
             egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| match self.tab {
                 Tab::Settings => {}
-                Tab::Containers => containers(ui, rows, &f, self.state_filter, &self.stats, &mut act),
+                Tab::Containers => containers(ui, rows, &f, self.state_filter, &self.stats, &mut self.selected, &mut act),
                 Tab::Images => images(ui, rows, &f, &mut act),
                 Tab::Volumes => volumes(ui, rows, &f, &mut act),
                 Tab::Networks => networks(ui, rows, &f, &mut act),

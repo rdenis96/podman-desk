@@ -4,7 +4,7 @@ use crate::i18n::{t, tf};
 use crate::{Act, Ask, AMBER, GREEN, RED};
 use eframe::egui::{self, collapsing_header::CollapsingState, Align, Color32, Layout, RichText};
 use serde_json::Value;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 pub type Stats = HashMap<String, Stat>;
 
@@ -74,14 +74,15 @@ fn titles(ui: &mut egui::Ui, title: &str, sub: &str, links: &[(String, Option<u6
 
 /// Actions are added right-to-left, so list them in reverse of how they should read.
 fn row(ui: &mut egui::Ui, status: Option<Color32>, title: &str, sub: &str, actions: impl FnOnce(&mut egui::Ui)) {
-    row_m(ui, status, title, sub, &[], &vec![], actions);
+    row_m(ui, |ui| if let Some(c) = status { dot(ui, c); }, title, sub, &[], &vec![], actions);
 }
 
-fn row_m(ui: &mut egui::Ui, status: Option<Color32>, title: &str, sub: &str, links: &[(String, Option<u64>)], metrics: &Metrics, actions: impl FnOnce(&mut egui::Ui)) {
+/// `lead` draws at the card's left edge: the status dot, and for containers a checkbox before it.
+fn row_m(ui: &mut egui::Ui, lead: impl FnOnce(&mut egui::Ui), title: &str, sub: &str, links: &[(String, Option<u64>)], metrics: &Metrics, actions: impl FnOnce(&mut egui::Ui)) {
     card_frame(ui).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal(|ui| {
-            if let Some(c) = status { dot(ui, c); }
+            lead(ui);
             titles(ui, title, sub, links, metrics);
             ui.with_layout(Layout::right_to_left(Align::Center), actions);
         });
@@ -309,7 +310,51 @@ fn group_of(c: &Value) -> Option<(String, String)> {
 /// What the filter searches: name, image and published ports (so 5432 finds the database).
 fn container_text(c: &Value) -> String { format!("{} {} {}", first_name(c), s(c, "Image"), ports(c)) }
 
-pub fn containers(ui: &mut egui::Ui, rows: &[Value], f: &str, state: StateFilter, stats: &Stats, act: &mut Option<Act>) {
+/// What the bulk bar's buttons act on: the selected containers that are also visible under the text filter and state pill.
+/// `start` holds the ones that are not running, `stop` the running ones.
+#[derive(Debug, PartialEq, Default)]
+pub struct Targets { pub all: Vec<String>, pub start: Vec<String>, pub stop: Vec<String> }
+
+/// `f` is the lower-cased filter text, as `containers` gets it.
+pub fn bulk_targets(rows: &[Value], f: &str, state: StateFilter, selected: &HashSet<String>) -> Targets {
+    let mut t = Targets::default();
+    for c in shown(rows, f, container_text).filter(|c| state.matches(c) && selected.contains(s(c, "Id"))) {
+        let id = s(c, "Id").to_string();
+        if s(c, "State") == "running" { t.stop.push(id.clone()); } else { t.start.push(id.clone()); }
+        t.all.push(id);
+    }
+    t
+}
+
+/// Forgets selected containers that a fresh list no longer has.
+pub fn prune_selection(selected: &mut HashSet<String>, rows: &Value) {
+    let ids: HashSet<&str> = rows.as_array().into_iter().flatten().map(|c| s(c, "Id")).collect();
+    selected.retain(|id| ids.contains(id.as_str()));
+}
+
+/// "3 selected   Start  Stop  Remove  Clear", above the list while anything is selected. Queuing an action ends the selection.
+pub fn bulk_bar(ui: &mut egui::Ui, todo: &Targets, selected: &mut HashSet<String>, act: &mut Option<Act>) {
+    let ids = |verb: &str, ids: &[String]| -> Vec<String> { [verb.to_string()].into_iter().chain(strings(ids)).collect() };
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(tf!("{n} selected", n = todo.all.len())).strong());
+        let go = |ui: &mut egui::Ui, on: bool, text: &str, tip: &str, tone: Tone| ui.add_enabled_ui(on, |ui| action(ui, text, tip, tone)).inner;
+        if go(ui, !todo.start.is_empty(), t("Start"), t("Start the selected containers that are stopped"), Tone::Primary) {
+            *act = Some(Act::Exec(ids("start", &todo.start), tf!("Started {n} containers", n = todo.start.len())));
+            selected.clear();
+        }
+        if go(ui, !todo.stop.is_empty(), t("Stop"), t("Stop the selected containers that are running"), Tone::Neutral) {
+            *act = Some(Act::Exec(ids("stop", &todo.stop), tf!("Stopped {n} containers", n = todo.stop.len())));
+            selected.clear();
+        }
+        if go(ui, !todo.all.is_empty(), t("Remove"), t("Remove the selected containers"), Tone::Danger) {
+            *act = Some(Act::Confirm(tf!("Remove {n} containers? Their anonymous volumes go too; named volumes stay.", n = todo.all.len()), rm_args(&todo.all), tf!("Removed {n} containers", n = todo.all.len()), t("Remove").into()));
+            selected.clear();
+        }
+        if action(ui, t("Clear"), t("Unselect everything"), Tone::Neutral) { selected.clear(); }
+    });
+}
+
+pub fn containers(ui: &mut egui::Ui, rows: &[Value], f: &str, state: StateFilter, stats: &Stats, selected: &mut HashSet<String>, act: &mut Option<Act>) {
     if empty(ui, rows.len(), t("No containers yet."), Some((t("+ Run image"), t("Run a container from an image"), Act::Run(String::new()))), act) { return; }
     let mut order: Vec<String> = vec![];
     let mut groups: HashMap<String, (String, Vec<&Value>)> = HashMap::new();
@@ -333,12 +378,12 @@ pub fn containers(ui: &mut egui::Ui, rows: &[Value], f: &str, state: StateFilter
     for g in &order {
         let (label, members) = &groups[g];
         // A group of one is just a container; grouping starts at two.
-        if members.len() < 2 { singles.extend(members); } else { group(ui, g, label, members, stats, act); }
+        if members.len() < 2 { singles.extend(members); } else { group(ui, g, label, members, stats, selected, act); }
     }
-    for c in singles { container_row(ui, c, stats, act); }
+    for c in singles { container_row(ui, c, stats, selected, act); }
 }
 
-fn group(ui: &mut egui::Ui, key: &str, name: &str, members: &[&Value], stats: &Stats, act: &mut Option<Act>) {
+fn group(ui: &mut egui::Ui, key: &str, name: &str, members: &[&Value], stats: &Stats, selected: &mut HashSet<String>, act: &mut Option<Act>) {
     let ids: Vec<String> = members.iter().map(|c| s(c, "Id").to_string()).collect();
     let running = members.iter().filter(|c| s(c, "State") == "running").count();
     let color = if running == members.len() { GREEN } else if running == 0 { IDLE } else { AMBER };
@@ -366,12 +411,12 @@ fn group(ui: &mut egui::Ui, key: &str, name: &str, members: &[&Value], stats: &S
             })
             .body(|ui| {
                 ui.add_space(6.0);
-                for c in members { container_row(ui, c, stats, act); }
+                for c in members { container_row(ui, c, stats, selected, act); }
             });
     });
 }
 
-fn container_row(ui: &mut egui::Ui, c: &Value, stats: &Stats, act: &mut Option<Act>) {
+fn container_row(ui: &mut egui::Ui, c: &Value, stats: &Stats, selected: &mut HashSet<String>, act: &mut Option<Act>) {
     let (id, state, name) = (s(c, "Id").to_string(), s(c, "State"), first_name(c));
     let mut sub = s(c, "Image").to_string();
     let links = port_items(c);
@@ -383,7 +428,12 @@ fn container_row(ui: &mut egui::Ui, c: &Value, stats: &Stats, act: &mut Option<A
         tf!("{sub}  ·  created {time}", sub = sub, time = ago(c.get("Created").and_then(Value::as_i64).unwrap_or(0)))
     };
     let metrics = if state == "running" { stat_of(stats, &id).map(container_metrics).unwrap_or_default() } else { vec![] };
-    row_m(ui, Some(state_color(c)), &name, &sub, &links, &metrics, |ui| {
+    let tick = |ui: &mut egui::Ui| {
+        let mut on = selected.contains(&id);
+        if ui.checkbox(&mut on, "").changed() { if on { selected.insert(id.clone()); } else { selected.remove(&id); } }
+        dot(ui, state_color(c));
+    };
+    row_m(ui, tick, &name, &sub, &links, &metrics, |ui| {
         more(ui, |ui| {
             if state == "running" && item(ui, t("Restart"), false) { *act = Some(Act::Exec(vec!["restart".into(), id.clone()], tf!("Restarted {name}", name = name))); }
             if item(ui, t("Info"), false) { *act = Some(Act::Inspect(name.clone(), vec!["inspect".into(), id.clone()])); }
@@ -662,6 +712,30 @@ mod tests {
         let c = json!({ "Names": ["web"], "Image": "nginx", "Ports": [{ "host_port": 18090, "container_port": 80, "range": 3, "protocol": "tcp" }, { "host_port": 5432, "container_port": 5432 }] });
         let hit = |f: &str| shown(std::slice::from_ref(&c), f, container_text).count() == 1;
         assert!(hit("5432") && hit("18090") && hit("web") && hit("nginx") && !hit("9999"));
+    }
+
+    #[test]
+    fn bulk_actions_reach_only_selected_visible_containers() {
+        let c = |id: &str, name: &str, state: &str| json!({ "Id": id, "Names": [name], "Image": "img", "State": state, "ExitCode": 0 });
+        let rows = [c("1", "web", "running"), c("2", "web-old", "exited"), c("3", "db", "running"), c("4", "db-old", "exited"), c("5", "cache", "exited")];
+        let sel = |ids: &[&str]| ids.iter().map(|i| i.to_string()).collect::<HashSet<String>>();
+        let ids = |v: &[&str]| v.iter().map(|i| i.to_string()).collect::<Vec<String>>();
+        // Everything selected, nothing hidden: running ones to stop, the rest to start, all to remove.
+        let all = bulk_targets(&rows, "", StateFilter::All, &sel(&["1", "2", "3", "4", "5"]));
+        assert_eq!((all.all, all.start, all.stop), (ids(&["1", "2", "3", "4", "5"]), ids(&["2", "4", "5"]), ids(&["1", "3"])));
+        // The text filter hides 3, 4 and 5: selected but untouched, and not counted.
+        let web = bulk_targets(&rows, "web", StateFilter::All, &sel(&["1", "2", "3", "5"]));
+        assert_eq!((web.all, web.start, web.stop), (ids(&["1", "2"]), ids(&["2"]), ids(&["1"])));
+        // The Running pill hides the stopped ones the same way.
+        let run = bulk_targets(&rows, "", StateFilter::Running, &sel(&["1", "2", "4"]));
+        assert_eq!((run.all, run.start, run.stop), (ids(&["1"]), vec![], ids(&["1"])));
+        // Only stopped selected: nothing to stop. Nothing selected: nothing at all.
+        assert!(bulk_targets(&rows, "", StateFilter::All, &sel(&["2", "5"])).stop.is_empty());
+        assert_eq!(bulk_targets(&rows, "", StateFilter::All, &sel(&[])), Targets::default());
+        // A refresh drops ids that are gone.
+        let mut s = sel(&["1", "9"]);
+        prune_selection(&mut s, &json!(rows));
+        assert_eq!(s, sel(&["1"]));
     }
 
     #[test]
