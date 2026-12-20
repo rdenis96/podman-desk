@@ -29,7 +29,7 @@ enum Tab { Containers, Images, Volumes, Networks, Pods, Machines, System, Settin
 /// Saved on every change to %APPDATA%\Tender\settings.json (Windows) or ~/Library/Application Support/Tender/settings.json (macOS).
 #[derive(Clone)]
 struct Settings {
-    check_updates: bool, dark: bool, refresh: u64, zoom: f32,
+    check_updates: bool, theme: egui::ThemePreference, refresh: u64, zoom: f32,
     /// "auto", "podman", "docker" or "nerdctl".
     engine: String,
     /// Custom executable for the active engine; empty means find it.
@@ -39,7 +39,7 @@ struct Settings {
 }
 
 impl Default for Settings {
-    fn default() -> Self { Self { check_updates: true, dark: true, refresh: 3, zoom: 1.0, engine: "auto".into(), path: String::new(), lang: "auto".into() } }
+    fn default() -> Self { Self { check_updates: true, theme: egui::ThemePreference::System, refresh: 3, zoom: 1.0, engine: "auto".into(), path: String::new(), lang: "auto".into() } }
 }
 
 impl Settings {
@@ -55,14 +55,26 @@ impl Settings {
     }
 
     fn load() -> Self {
-        let d = Self::default();
         let v: Value = Self::path()
             .and_then(|p| std::fs::read_to_string(p).ok())
             .and_then(|t| serde_json::from_str(&t).ok())
             .unwrap_or(Value::Null);
+        Self::from_json(&v)
+    }
+
+    /// Every field falls back to its default when missing or of the wrong type.
+    fn from_json(v: &Value) -> Self {
+        let d = Self::default();
         Self {
             check_updates: v["check_updates"].as_bool().unwrap_or(d.check_updates),
-            dark: v["dark"].as_bool().unwrap_or(d.dark),
+            theme: match (v["theme"].as_str(), v["dark"].as_bool()) {
+                (Some("system"), _) => egui::ThemePreference::System,
+                (Some("dark"), _) => egui::ThemePreference::Dark,
+                (Some("light"), _) => egui::ThemePreference::Light,
+                // Files from before "theme" existed only have "dark".
+                (_, Some(dark)) => if dark { egui::ThemePreference::Dark } else { egui::ThemePreference::Light },
+                _ => d.theme,
+            },
             refresh: v["refresh"].as_u64().unwrap_or(d.refresh),
             zoom: v["zoom"].as_f64().map_or(d.zoom, |z| (z as f32).clamp(0.7, 2.0)),
             engine: v["engine"].as_str().filter(|e| Engine::from_name(e).is_some()).unwrap_or("auto").to_string(),
@@ -74,9 +86,13 @@ impl Settings {
     fn save(&self) {
         if let Some(p) = Self::path() {
             let _ = std::fs::create_dir_all(p.parent().unwrap());
-            let _ = std::fs::write(p, serde_json::json!({ "dark": self.dark, "refresh": self.refresh, "zoom": self.zoom, "engine": self.engine, "path": self.path, "check_updates": self.check_updates, "lang": self.lang }).to_string());
+            let _ = std::fs::write(p, serde_json::json!({ "theme": theme_name(self.theme), "refresh": self.refresh, "zoom": self.zoom, "engine": self.engine, "path": self.path, "check_updates": self.check_updates, "lang": self.lang }).to_string());
         }
     }
+}
+
+fn theme_name(p: egui::ThemePreference) -> &'static str {
+    match p { egui::ThemePreference::System => "system", egui::ThemePreference::Dark => "dark", egui::ThemePreference::Light => "light" }
 }
 
 const TABS: [Tab; 7] = [Tab::Containers, Tab::Images, Tab::Volumes, Tab::Networks, Tab::Pods, Tab::Machines, Tab::System];
@@ -109,6 +125,8 @@ enum Act {
     Logs(String),
     Inspect(String, Vec<String>),
     Shell(String),
+    /// Container id and its current name: opens the rename window.
+    Rename(String, String),
     Run(String),
     StopWsl,
     /// Open the one-field dialog of the Images / Volumes / Networks tab's create button.
@@ -118,6 +136,10 @@ enum Act {
 
 #[derive(Clone, Copy, PartialEq)]
 enum Ask { Pull, Volume, Network }
+
+struct RenameForm { id: String, old: String, text: String, /// Focus the field once, when the window opens.
+    focus: bool, /// Rename was pressed once: from then on the problem, if any, is shown.
+    tried: bool }
 
 struct Viewer { title: String, text: String, logs_of: Option<String>, follow: bool, find: String, last: Instant, loading: bool }
 
@@ -151,6 +173,7 @@ struct App {
     offline: Option<String>,
     viewer: Option<Viewer>,
     confirm: Option<(String, Vec<String>, String, String)>,
+    rename: Option<RenameForm>,
     run: Option<RunForm>,
     machine: Option<(podman::NewMachine, String)>,
     ask: Option<(Ask, String)>,
@@ -171,10 +194,12 @@ fn new_machine_form() -> (podman::NewMachine, String) {
 
 fn rgb(r: u8, g: u8, b: u8) -> Color32 { Color32::from_rgb(r, g, b) }
 
-fn apply_theme(ctx: &egui::Context, dark: bool) {
-    // Pin the theme, otherwise egui follows the OS and ignores the style set below.
-    ctx.set_theme(if dark { egui::Theme::Dark } else { egui::Theme::Light });
-    ctx.global_style_mut(|st| {
+/// System follows the OS and eframe keeps it current (winit's ThemeChanged event). Both the dark and the light
+/// style get the custom look, so a switch at runtime needs nothing more.
+fn apply_theme(ctx: &egui::Context, pref: egui::ThemePreference) {
+    ctx.set_theme(pref);
+    ctx.all_styles_mut(|st| {
+        let dark = st.visuals.dark_mode;
         st.spacing.item_spacing = egui::vec2(8.0, 8.0);
         st.spacing.button_padding = egui::vec2(11.0, 4.0);
         let acc = accent(dark);
@@ -218,14 +243,14 @@ impl App {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let cfg = Settings::load();
         i18n::set(&cfg.lang);
-        apply_theme(&cc.egui_ctx, cfg.dark);
+        apply_theme(&cc.egui_ctx, cfg.theme);
         cc.egui_ctx.set_zoom_factor(cfg.zoom);
         let (tx, rx) = channel();
         let mut app = Self {
             update: None,
             tab: Tab::Containers, data: HashMap::new(), filter: String::new(), state_filter: StateFilter::default(), tx, rx,
             last_fetch: Instant::now(), force: true, fetching: false, stats_fetching: false, last_stats: Instant::now(), stats: Stats::new(), hist: VecDeque::new(), busy: 0, status: None,
-            offline: None, viewer: None, confirm: None, run: None, machine: None, ask: None,
+            offline: None, viewer: None, confirm: None, rename: None, run: None, machine: None, ask: None,
             path_edit: cfg.path.clone(), cfg, detecting: false, update_checked: false, wsl_stopped: None, upgrading: None,
         };
         app.pick_engine(&cc.egui_ctx);
@@ -398,6 +423,25 @@ impl App {
         }
     }
 
+    /// Ctrl/⌘+F and Esc. Runs before anything is drawn and consumes the keys, so a text field never sees them.
+    fn keys(&mut self, ctx: &egui::Context) {
+        let top = ctx.top_layer_id().map(|l| l.id);
+        let is = |k: &str| top == Some(egui::Id::unique(k));
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F)) {
+            // The log window's box only when that window is the one on top; otherwise the list filter.
+            ctx.memory_mut(|m| m.request_focus(egui::Id::unique(if self.viewer.is_some() && is("viewer") { "viewer-find" } else { "filter" })));
+        }
+        // Esc closes the window on top, one per press.
+        if top.is_some() && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+            if is("confirm") { self.confirm = None; }
+            else if is("rename") { self.rename = None; }
+            else if is("run") { self.run = None; }
+            else if is("new-machine") { self.machine = None; }
+            else if is("ask-pull") || is("ask-volume") || is("ask-network") { self.ask = None; }
+            else if is("viewer") { self.viewer = None; }
+        }
+    }
+
     fn apply(&mut self, ctx: &egui::Context, act: Act) {
         match act {
             Act::Exec(a, done) => self.exec(ctx, a, done),
@@ -412,6 +456,7 @@ impl App {
                     ctx.request_repaint();
                 });
             }
+            Act::Rename(id, old) => self.rename = Some(RenameForm { id, text: old.clone(), old, tried: false, focus: true }),
             Act::Ask(kind) => self.ask = Some((kind, String::new())),
             Act::NewMachine => self.machine = Some(new_machine_form()),
             Act::Run(image) => self.run = Some(RunForm { image, ..Default::default() }),
@@ -425,6 +470,7 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.drain(&ctx);
+        self.keys(&ctx);
         // Successes fade; errors stay (they have a Details button). The 1 s repaint below makes this happen while idle. "Updating…" lasts as long as the update.
         if self.upgrading.is_none() && self.status.as_ref().is_some_and(|(ok, _, at)| *ok && at.elapsed() >= Duration::from_secs(6)) { self.status = None; }
         let is_podman = engine() == Engine::Podman;
@@ -446,7 +492,8 @@ impl eframe::App for App {
         let running = self.data.get(&Tab::Containers).and_then(Value::as_array)
             .map_or(0, |a| a.iter().filter(|c| s(c, "State") == "running").count());
 
-        let dark = self.cfg.dark;
+        let dark = ctx.theme() == egui::Theme::Dark;
+        let mut toggle_theme: Option<egui::ThemePreference> = None;
         let side = if dark { rgb(17, 19, 26) } else { rgb(236, 238, 245) };
         let nav = |ui: &mut egui::Ui, t: Tab, label: String, cur: Tab, switch: &mut Option<Tab>| {
             let on = cur == t;
@@ -464,7 +511,13 @@ impl eframe::App for App {
             .resizable(false)
             .frame(egui::Frame::new().fill(side).inner_margin(egui::Margin::symmetric(12, 14)))
             .show(ui, |ui| {
-                ui.label(RichText::new("Tender").size(20.0).strong().color(accent(dark)));
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Tender").size(20.0).strong().color(accent(dark)));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let (tip, to) = if dark { (t("Switch to the light theme"), egui::ThemePreference::Light) } else { (t("Switch to the dark theme"), egui::ThemePreference::Dark) };
+                        if theme_button(ui, dark, tip) { toggle_theme = Some(to); }
+                    });
+                });
                 ui.add_space(14.0);
                 for tb in TABS {
                     if !is_podman && matches!(tb, Tab::Pods | Tab::Machines) { continue; }
@@ -597,7 +650,7 @@ impl eframe::App for App {
                     }
                     if action(ui, t("Refresh"), t("Reload this list now"), Tone::Neutral) { self.force = true; }
                     if matches!(self.tab, Tab::Containers | Tab::Images | Tab::Volumes | Tab::Networks | Tab::Pods) {
-                        ui.add(egui::TextEdit::singleline(&mut self.filter).hint_text(t("Filter…")).desired_width(180.0).margin(egui::Margin::symmetric(8, 5)));
+                        ui.add(egui::TextEdit::singleline(&mut self.filter).id(egui::Id::unique("filter")).hint_text(t("Filter…")).desired_width(180.0).margin(egui::Margin::symmetric(8, 5)));
                     }
                 });
             });
@@ -639,6 +692,7 @@ impl eframe::App for App {
         if let Some(d) = details { self.viewer = Some(Viewer::new(t("Error details").into(), d, None)); }
         self.dialogs(&ctx);
         if let Some(a) = act { self.apply(&ctx, a); }
+        if let Some(p) = toggle_theme { self.cfg.theme = p; apply_theme(&ctx, p); self.cfg.save(); }
         if let Some(t) = switch { self.tab = t; self.filter.clear(); self.force = true; self.fetching = false; }
     }
 }
@@ -650,14 +704,14 @@ impl App {
         let mut reset = false;
         let mut test = false;
         let mut repick = false;
-        let mut set_theme: Option<bool> = None;
+        let mut set_theme: Option<egui::ThemePreference> = None;
         let mut set_zoom: Option<f32> = None;
 
         section(ui, t("Appearance"), |ui| {
             ui.horizontal(|ui| {
                 ui.label(t("Theme"));
-                for (name, d) in [(t("Dark"), true), (t("Light"), false)] {
-                    if ui.selectable_label(self.cfg.dark == d, name).clicked() && self.cfg.dark != d { set_theme = Some(d); }
+                for (name, p) in [(t("System"), egui::ThemePreference::System), (t("Dark"), egui::ThemePreference::Dark), (t("Light"), egui::ThemePreference::Light)] {
+                    if ui.selectable_label(self.cfg.theme == p, name).clicked() && self.cfg.theme != p { set_theme = Some(p); }
                 }
             });
             ui.horizontal(|ui| {
@@ -749,11 +803,11 @@ impl App {
             i18n::set(&self.cfg.lang);
             self.path_edit.clear();
             repick = true;
-            set_theme = Some(true);
+            set_theme = Some(egui::ThemePreference::System);
             set_zoom = Some(1.0);
             changed = true;
         }
-        if let Some(d) = set_theme { self.cfg.dark = d; apply_theme(&ctx, d); changed = true; }
+        if let Some(p) = set_theme { self.cfg.theme = p; apply_theme(&ctx, p); changed = true; }
         if let Some(z) = set_zoom { self.cfg.zoom = z; ctx.set_zoom_factor(z); changed = true; }
         if changed { self.cfg.save(); }
         if repick { self.pick_engine(&ctx); }
@@ -776,6 +830,31 @@ impl App {
                 });
             });
             if !open { self.confirm = None; }
+        }
+
+        if let Some(f) = self.rename.as_mut() {
+            let (mut open, mut go, mut cancel) = (true, false, false);
+            egui::Window::new(t("Rename container")).id(egui::Id::unique("rename")).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).open(&mut open).show(ctx, |ui| {
+                let field = ui.add(egui::TextEdit::singleline(&mut f.text).desired_width(320.0));
+                if std::mem::take(&mut f.focus) { field.request_focus(); }
+                // Enter only counts when typed in this field, not in another window's.
+                let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                if f.tried && let Some(p) = rename_problem(&f.old, &f.text) { ui.label(RichText::new(p).color(RED)); }
+                ui.horizontal(|ui| {
+                    go = action(ui, t("Rename"), t("Rename the container"), Tone::Primary) || enter;
+                    if action(ui, t("Cancel"), t("Close without doing anything"), Tone::Neutral) { cancel = true; }
+                });
+            });
+            if cancel { open = false; }
+            if go {
+                f.tried = true;
+                if rename_problem(&f.old, &f.text).is_none() {
+                    let new = f.text.trim().to_string();
+                    exec = Some((vec!["rename".into(), f.id.clone(), new.clone()], tf!("Renamed {old} to {new}", old = f.old, new = new)));
+                    open = false;
+                }
+            }
+            if !open { self.rename = None; }
         }
 
         if let Some((kind, text)) = self.ask.as_mut() {
@@ -878,7 +957,7 @@ impl App {
                         ui.checkbox(&mut v.follow, t("Follow"));
                     }
                     if action(ui, t("Copy"), t("Copy to the clipboard"), Tone::Neutral) { ui.ctx().copy_text(v.text.clone()); }
-                    ui.add(egui::TextEdit::singleline(&mut v.find).hint_text(t("Search…")).desired_width(180.0).margin(egui::Margin::symmetric(8, 5)));
+                    ui.add(egui::TextEdit::singleline(&mut v.find).id(egui::Id::unique("viewer-find")).hint_text(t("Search…")).desired_width(180.0).margin(egui::Margin::symmetric(8, 5)));
                     let needle = v.find.to_lowercase();
                     if !needle.is_empty() { ui.label(RichText::new(match_label(v.text.lines().filter(|l| l.to_lowercase().contains(&needle)).count())).weak()); }
                 });
@@ -920,6 +999,18 @@ fn main() -> eframe::Result {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settings_theme_from_old_and_new_files() {
+        use egui::ThemePreference::{Dark, Light, System};
+        let theme = |j: &str| Settings::from_json(&serde_json::from_str(j).unwrap()).theme;
+        assert_eq!((theme(r#"{"dark":true}"#), theme(r#"{"dark":false}"#)), (Dark, Light)); // old format
+        assert_eq!((theme(r#"{"theme":"system"}"#), theme(r#"{"theme":"dark"}"#), theme(r#"{"theme":"light"}"#)), (System, Dark, Light));
+        assert_eq!(theme(r#"{"theme":"light","dark":true}"#), Light); // the new key wins
+        assert_eq!((theme("{}"), theme("null"), theme(r#"{"theme":7,"dark":"yes"}"#), theme(r#"{"theme":"blue"}"#)), (System, System, System, System));
+        assert_eq!(theme(r#"{"theme":"blue","dark":false}"#), Light);
+        for p in [System, Dark, Light] { assert_eq!(theme(&format!(r#"{{"theme":"{}"}}"#, theme_name(p))), p); }
+    }
 
     #[test]
     fn match_counts_read_naturally() {

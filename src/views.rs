@@ -152,7 +152,43 @@ pub fn action(ui: &mut egui::Ui, text: &str, tip: &str, tone: Tone) -> bool {
     .inner
 }
 
+/// The ⋯ button: the actions a row uses less often, or that destroy something.
+fn more(ui: &mut egui::Ui, items: impl FnOnce(&mut egui::Ui)) {
+    ui.menu_button(MORE, items).response.on_hover_text(t("More actions"));
+}
+
+/// One entry of a ⋯ menu; closes the menu when picked. Danger entries are red.
+fn item(ui: &mut egui::Ui, text: &str, danger: bool) -> bool {
+    let label = RichText::new(text);
+    let picked = ui.button(if danger { label.color(RED) } else { label }).clicked();
+    if picked { ui.close(); }
+    picked
+}
+
+/// Label of the row's "more actions" menu: egui's bundled font has no ⋯, so the plain ellipsis it does have.
+const MORE: &str = "…";
+
 fn btn(ui: &mut egui::Ui, text: &str, tip: &str) -> bool { action(ui, text, tip, Tone::Neutral) }
+
+/// The sidebar's theme switch: a sun in dark mode, a crescent moon in light mode, drawn rather than typed
+/// because egui's bundled fonts have neither symbol.
+pub fn theme_button(ui: &mut egui::Ui, dark: bool, tip: &str) -> bool {
+    let r = ui.add(egui::Button::new("").min_size(egui::vec2(28.0, 24.0))).on_hover_text(tip);
+    let (c, col) = (r.rect.center(), ui.visuals().widgets.style(&r).fg_stroke.color);
+    let at = |o: egui::Pos2, rad: f32, deg: f32| o + rad * egui::vec2(deg.to_radians().cos(), deg.to_radians().sin());
+    let p = ui.painter();
+    if dark {
+        p.circle_filled(c, 3.5, col);
+        for i in 0..8 { let a = i as f32 * 45.0; p.line_segment([at(c, 5.5, a), at(c, 7.5, a)], egui::Stroke::new(1.5, col)); }
+    } else {
+        // Outer circle r 7 minus a circle r 6 four px to the right; they cross at ±58.8° on the outer, ±93.6° on the inner.
+        let (o, q) = (c - egui::vec2(1.5, 0.0), c + egui::vec2(2.5, 0.0));
+        let mut pts: Vec<egui::Pos2> = (0..=24).map(|i| at(o, 7.0, 58.8 + i as f32 * 242.4 / 24.0)).collect();
+        pts.extend((0..=24).map(|i| at(q, 6.0, 266.4 - i as f32 * 172.8 / 24.0)));
+        p.add(egui::Shape::closed_line(pts, egui::Stroke::new(1.5, col)));
+    }
+    r.clicked()
+}
 fn danger(ui: &mut egui::Ui, text: &str, tip: &str) -> bool { action(ui, text, tip, Tone::Danger) }
 fn primary(ui: &mut egui::Ui, text: &str, tip: &str) -> bool { action(ui, text, tip, Tone::Primary) }
 
@@ -244,6 +280,16 @@ fn shown<'a>(rows: &'a [Value], f: &'a str, text: impl Fn(&Value) -> String + 'a
 
 fn strings(v: &[String]) -> impl Iterator<Item = String> + '_ { v.iter().cloned() }
 
+/// Why `new` cannot be `old`'s replacement name, by the Docker/Podman rule `^[a-zA-Z0-9][a-zA-Z0-9_.-]*$`; None: go ahead.
+pub fn rename_problem(old: &str, new: &str) -> Option<&'static str> {
+    let new = new.trim();
+    let mut ch = new.chars();
+    if new.is_empty() { Some(t("Enter a name")) }
+    else if !ch.next().is_some_and(|c| c.is_ascii_alphanumeric()) || !ch.all(|c| c.is_ascii_alphanumeric() || "_.-".contains(c)) { Some(t("Use letters, digits, _ . - and start with a letter or digit")) }
+    else if new == old { Some(t("That is already its name")) }
+    else { None }
+}
+
 /// `rm -f -v`: anonymous volumes go with their container, since nothing else could find them by name later. Named volumes are kept.
 pub fn rm_args(ids: &[String]) -> Vec<String> { ["rm", "-f", "-v"].map(String::from).into_iter().chain(strings(ids)).collect() }
 
@@ -305,9 +351,11 @@ fn group(ui: &mut egui::Ui, key: &str, name: &str, members: &[&Value], stats: &S
                 dot(ui, color);
                 titles(ui, name, &sub, &[], &sum_metrics(&members.iter().filter_map(|c| stat_of(stats, s(c, "Id"))).collect::<Vec<_>>()));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if danger(ui, t("Remove all"), t("Remove every container in this group")) {
-                        *act = Some(Act::Confirm(tf!("Remove all {n} containers in {name}? Their anonymous volumes go too; named volumes stay.", n = ids.len(), name = name), rm_args(&ids), tf!("Removed {n} containers", n = ids.len()), t("Remove").into()));
-                    }
+                    more(ui, |ui| {
+                        if item(ui, t("Remove all"), true) {
+                            *act = Some(Act::Confirm(tf!("Remove all {n} containers in {name}? Their anonymous volumes go too; named volumes stay.", n = ids.len(), name = name), rm_args(&ids), tf!("Removed {n} containers", n = ids.len()), t("Remove").into()));
+                        }
+                    });
                     if running > 0 && btn(ui, t("Stop all"), t("Stop the running containers")) {
                         *act = Some(Act::Exec(["stop"].map(String::from).into_iter().chain(strings(&ids)).collect(), tf!("Stopped {n} containers", n = running)));
                     }
@@ -336,12 +384,15 @@ fn container_row(ui: &mut egui::Ui, c: &Value, stats: &Stats, act: &mut Option<A
     };
     let metrics = if state == "running" { stat_of(stats, &id).map(container_metrics).unwrap_or_default() } else { vec![] };
     row_m(ui, Some(state_color(c)), &name, &sub, &links, &metrics, |ui| {
-        if danger(ui, t("Remove"), t("Remove container")) { *act = Some(Act::Confirm(tf!("Remove container {name}? Its anonymous volumes go too; named volumes stay.", name = name), rm_args(std::slice::from_ref(&id)), tf!("Removed {name}", name = name), t("Remove").into())); }
-        if btn(ui, t("Info"), t("Inspect")) { *act = Some(Act::Inspect(name.clone(), vec!["inspect".into(), id.clone()])); }
+        more(ui, |ui| {
+            if state == "running" && item(ui, t("Restart"), false) { *act = Some(Act::Exec(vec!["restart".into(), id.clone()], tf!("Restarted {name}", name = name))); }
+            if item(ui, t("Info"), false) { *act = Some(Act::Inspect(name.clone(), vec!["inspect".into(), id.clone()])); }
+            if item(ui, t("Rename"), false) { *act = Some(Act::Rename(id.clone(), name.clone())); }
+            if item(ui, t("Remove"), true) { *act = Some(Act::Confirm(tf!("Remove container {name}? Its anonymous volumes go too; named volumes stay.", name = name), rm_args(std::slice::from_ref(&id)), tf!("Removed {name}", name = name), t("Remove").into())); }
+        });
         if btn(ui, t("Logs"), t("Show logs")) { *act = Some(Act::Logs(id.clone())); }
         if state == "running" {
             if btn(ui, t("Shell"), t("Open a shell in this container")) { *act = Some(Act::Shell(id.clone())); }
-            if btn(ui, t("Restart"), t("Restart")) { *act = Some(Act::Exec(vec!["restart".into(), id.clone()], tf!("Restarted {name}", name = name))); }
             if btn(ui, t("Stop"), t("Stop")) { *act = Some(Act::Exec(vec!["stop".into(), id.clone()], tf!("Stopped {name}", name = name))); }
         } else if primary(ui, t("Start"), t("Start")) { *act = Some(Act::Exec(vec!["start".into(), id.clone()], tf!("Started {name}", name = name))); }
     });
@@ -576,6 +627,30 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    /// Every non-ASCII character in the interface's string literals must exist in egui's bundled font,
+    /// or it is drawn as an empty box (as ⋯, ☀ and 🌙 were).
+    #[test]
+    fn interface_symbols_exist_in_the_font() {
+        use eframe::egui::{epaint::text::{Fonts, TextOptions}, FontDefinitions, FontFamily};
+        let mut fonts = Fonts::new(TextOptions::default(), FontDefinitions::default());
+        let have = fonts.with_pixels_per_point(1.0).characters(&FontFamily::Proportional).clone();
+        let mut missing = vec![];
+        for f in ["main.rs", "views.rs", "podman.rs"] {
+            let src = std::fs::read_to_string(format!("{}/src/{f}", env!("CARGO_MANIFEST_DIR"))).unwrap();
+            for line in src.lines().take_while(|l| !l.starts_with("#[cfg(test)]")) {
+                let (mut in_str, mut prev) = (false, ' ');
+                for (i, c) in line.char_indices() {
+                    if c == '"' && prev != '\\' { in_str = !in_str; }
+                    else if !in_str && line[i..].starts_with("//") { break; }
+                    else if in_str && !c.is_ascii() && !have.contains_key(&c) { missing.push(format!("{f}: {c} U+{:04X}", c as u32)); }
+                    prev = c;
+                }
+            }
+        }
+        assert!(missing.is_empty(), "not in the font: {missing:?}");
+        assert!(MORE.chars().all(|c| have.contains_key(&c)));
+    }
+
     #[test]
     fn filter_finds_a_container_by_port() {
         let c = json!({ "Names": ["web"], "Image": "nginx", "Ports": [{ "host_port": 18090, "container_port": 80, "range": 3, "protocol": "tcp" }, { "host_port": 5432, "container_port": 5432 }] });
@@ -593,6 +668,14 @@ mod tests {
     }
 
     #[test]
+    fn rename_names_follow_the_engine_rule() {
+        for ok in ["web", "a", "My_db-1.x", "9lives"] { assert_eq!(rename_problem("old", ok), None, "{ok}"); }
+        assert_eq!(rename_problem("old", " web "), None);
+        for bad in ["", "   ", "-web", ".web", "_web", "we b", "web/1", "wéb", "web:1"] { assert!(rename_problem("old", bad).is_some(), "{bad:?}"); }
+        assert!(rename_problem("web", "web").is_some() && rename_problem("web", " web ").is_some());
+    }
+
+    #[test]
     fn exit_code_colour_rule() {
         let c = |state: &str, code: i64| json!({ "State": state, "ExitCode": code });
         for code in [0, 137, 143] { assert!(!failed(&c("exited", code)) && state_color(&c("exited", code)) == IDLE, "{code}"); }
@@ -602,3 +685,4 @@ mod tests {
         assert_eq!(exit_code(&json!({ "State": "exited" })), Some(0));
     }
 }
+
