@@ -154,7 +154,7 @@ pub fn action(ui: &mut egui::Ui, text: &str, tip: &str, tone: Tone) -> bool {
 
 /// The ⋯ button: the actions a row uses less often, or that destroy something.
 fn more(ui: &mut egui::Ui, items: impl FnOnce(&mut egui::Ui)) {
-    ui.menu_button("⋯", items).response.on_hover_text(t("More actions"));
+    ui.menu_button(MORE, items).response.on_hover_text(t("More actions"));
 }
 
 /// One entry of a ⋯ menu; closes the menu when picked. Danger entries are red.
@@ -165,7 +165,30 @@ fn item(ui: &mut egui::Ui, text: &str, danger: bool) -> bool {
     picked
 }
 
+/// Label of the row's "more actions" menu: egui's bundled font has no ⋯, so the plain ellipsis it does have.
+const MORE: &str = "…";
+
 fn btn(ui: &mut egui::Ui, text: &str, tip: &str) -> bool { action(ui, text, tip, Tone::Neutral) }
+
+/// The sidebar's theme switch: a sun in dark mode, a crescent moon in light mode, drawn rather than typed
+/// because egui's bundled fonts have neither symbol.
+pub fn theme_button(ui: &mut egui::Ui, dark: bool, tip: &str) -> bool {
+    let r = ui.add(egui::Button::new("").min_size(egui::vec2(28.0, 24.0))).on_hover_text(tip);
+    let (c, col) = (r.rect.center(), ui.visuals().widgets.style(&r).fg_stroke.color);
+    let at = |o: egui::Pos2, rad: f32, deg: f32| o + rad * egui::vec2(deg.to_radians().cos(), deg.to_radians().sin());
+    let p = ui.painter();
+    if dark {
+        p.circle_filled(c, 3.5, col);
+        for i in 0..8 { let a = i as f32 * 45.0; p.line_segment([at(c, 5.5, a), at(c, 7.5, a)], egui::Stroke::new(1.5, col)); }
+    } else {
+        // Outer circle r 7 minus a circle r 6 four px to the right; they cross at ±58.8° on the outer, ±93.6° on the inner.
+        let (o, q) = (c - egui::vec2(1.5, 0.0), c + egui::vec2(2.5, 0.0));
+        let mut pts: Vec<egui::Pos2> = (0..=24).map(|i| at(o, 7.0, 58.8 + i as f32 * 242.4 / 24.0)).collect();
+        pts.extend((0..=24).map(|i| at(q, 6.0, 266.4 - i as f32 * 172.8 / 24.0)));
+        p.add(egui::Shape::closed_line(pts, egui::Stroke::new(1.5, col)));
+    }
+    r.clicked()
+}
 fn danger(ui: &mut egui::Ui, text: &str, tip: &str) -> bool { action(ui, text, tip, Tone::Danger) }
 fn primary(ui: &mut egui::Ui, text: &str, tip: &str) -> bool { action(ui, text, tip, Tone::Primary) }
 
@@ -604,6 +627,30 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    /// Every non-ASCII character in the interface's string literals must exist in egui's bundled font,
+    /// or it is drawn as an empty box (as ⋯, ☀ and 🌙 were).
+    #[test]
+    fn interface_symbols_exist_in_the_font() {
+        use eframe::egui::{epaint::text::{Fonts, TextOptions}, FontDefinitions, FontFamily};
+        let mut fonts = Fonts::new(TextOptions::default(), FontDefinitions::default());
+        let have = fonts.with_pixels_per_point(1.0).characters(&FontFamily::Proportional).clone();
+        let mut missing = vec![];
+        for f in ["main.rs", "views.rs", "podman.rs"] {
+            let src = std::fs::read_to_string(format!("{}/src/{f}", env!("CARGO_MANIFEST_DIR"))).unwrap();
+            for line in src.lines().take_while(|l| !l.starts_with("#[cfg(test)]")) {
+                let (mut in_str, mut prev) = (false, ' ');
+                for (i, c) in line.char_indices() {
+                    if c == '"' && prev != '\\' { in_str = !in_str; }
+                    else if !in_str && line[i..].starts_with("//") { break; }
+                    else if in_str && !c.is_ascii() && !have.contains_key(&c) { missing.push(format!("{f}: {c} U+{:04X}", c as u32)); }
+                    prev = c;
+                }
+            }
+        }
+        assert!(missing.is_empty(), "not in the font: {missing:?}");
+        assert!(MORE.chars().all(|c| have.contains_key(&c)));
+    }
+
     #[test]
     fn filter_finds_a_container_by_port() {
         let c = json!({ "Names": ["web"], "Image": "nginx", "Ports": [{ "host_port": 18090, "container_port": 80, "range": 3, "protocol": "tcp" }, { "host_port": 5432, "container_port": 5432 }] });
@@ -638,3 +685,4 @@ mod tests {
         assert_eq!(exit_code(&json!({ "State": "exited" })), Some(0));
     }
 }
+

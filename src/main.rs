@@ -514,8 +514,8 @@ impl eframe::App for App {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("Tender").size(20.0).strong().color(accent(dark)));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let (icon, tip, to) = if dark { ("☀", t("Switch to the light theme"), egui::ThemePreference::Light) } else { ("🌙", t("Switch to the dark theme"), egui::ThemePreference::Dark) };
-                        if action(ui, icon, tip, Tone::Neutral) { toggle_theme = Some(to); }
+                        let (tip, to) = if dark { (t("Switch to the light theme"), egui::ThemePreference::Light) } else { (t("Switch to the dark theme"), egui::ThemePreference::Dark) };
+                        if theme_button(ui, dark, tip) { toggle_theme = Some(to); }
                     });
                 });
                 ui.add_space(14.0);
