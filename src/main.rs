@@ -36,10 +36,12 @@ struct Settings {
     path: String,
     /// "auto" (the OS language), "en" or a code from `i18n::LANGS`.
     lang: String,
+    /// Docker context or Podman connection every command is aimed at; empty means the engine's own default.
+    connection: String,
 }
 
 impl Default for Settings {
-    fn default() -> Self { Self { check_updates: true, theme: egui::ThemePreference::System, refresh: 3, zoom: 1.0, engine: "auto".into(), path: String::new(), lang: "auto".into() } }
+    fn default() -> Self { Self { check_updates: true, theme: egui::ThemePreference::System, refresh: 3, zoom: 1.0, engine: "auto".into(), path: String::new(), lang: "auto".into(), connection: String::new() } }
 }
 
 impl Settings {
@@ -80,13 +82,14 @@ impl Settings {
             engine: v["engine"].as_str().filter(|e| Engine::from_name(e).is_some()).unwrap_or("auto").to_string(),
             path: v["path"].as_str().unwrap_or("").to_string(),
             lang: v["lang"].as_str().filter(|l| *l == "en" || i18n::LANGS.iter().any(|x| x.0 == *l)).unwrap_or("auto").to_string(),
+            connection: v["connection"].as_str().unwrap_or("").to_string(),
         }
     }
 
     fn save(&self) {
         if let Some(p) = Self::path() {
             let _ = std::fs::create_dir_all(p.parent().unwrap());
-            let _ = std::fs::write(p, serde_json::json!({ "theme": theme_name(self.theme), "refresh": self.refresh, "zoom": self.zoom, "engine": self.engine, "path": self.path, "check_updates": self.check_updates, "lang": self.lang }).to_string());
+            let _ = std::fs::write(p, serde_json::json!({ "theme": theme_name(self.theme), "refresh": self.refresh, "zoom": self.zoom, "engine": self.engine, "path": self.path, "check_updates": self.check_updates, "lang": self.lang, "connection": self.connection }).to_string());
         }
     }
 }
@@ -113,6 +116,8 @@ enum Msg {
     Done(Result<String, String>),
     Text(String, Result<String, String>),
     Engine(Engine),
+    /// The engine they were listed for, and the list.
+    Conns(Engine, Result<Vec<podman::Conn>, String>),
     WslStopped(Result<String, String>),
 }
 
@@ -186,6 +191,8 @@ struct App {
     wsl_stopped: Option<String>,
     /// While Update runs: the latest line of its output, shown in the banner.
     upgrading: Option<String>,
+    /// The engine's contexts / connections for the Settings row; None while loading.
+    conns: Option<Result<Vec<podman::Conn>, String>>,
 }
 
 fn new_machine_form() -> (podman::NewMachine, String) {
@@ -251,7 +258,7 @@ impl App {
             tab: Tab::Containers, data: HashMap::new(), filter: String::new(), state_filter: StateFilter::default(), tx, rx,
             last_fetch: Instant::now(), force: true, fetching: false, stats_fetching: false, last_stats: Instant::now(), stats: Stats::new(), hist: VecDeque::new(), busy: 0, status: None,
             offline: None, viewer: None, confirm: None, rename: None, run: None, machine: None, ask: None,
-            path_edit: cfg.path.clone(), cfg, detecting: false, update_checked: false, wsl_stopped: None, upgrading: None,
+            path_edit: cfg.path.clone(), cfg, detecting: false, update_checked: false, wsl_stopped: None, upgrading: None, conns: None,
         };
         app.pick_engine(&cc.egui_ctx);
         app
@@ -261,6 +268,8 @@ impl App {
     /// Clears everything the old engine showed. An in-flight fetch from the old engine may still land once (tolerated).
     fn pick_engine(&mut self, ctx: &egui::Context) {
         podman::set_binary(&self.cfg.path);
+        podman::set_connection(&self.cfg.connection);
+        self.conns = None;
         self.data.clear();
         self.stats.clear();
         self.hist.clear();
@@ -268,7 +277,7 @@ impl App {
         (self.force, self.fetching, self.stats_fetching) = (true, false, false);
         self.wsl_stopped = None;
         match Engine::from_name(&self.cfg.engine) {
-            Some(e) => { podman::set_engine(e); podman::keep_wsl_alive(); self.detecting = false; self.check_update(ctx); }
+            Some(e) => { podman::set_engine(e); podman::keep_wsl_alive(); self.detecting = false; self.check_update(ctx); self.fetch_conns(ctx); }
             None => {
                 self.detecting = true;
                 let (tx, ctx) = (self.tx.clone(), ctx.clone());
@@ -278,6 +287,17 @@ impl App {
                 });
             }
         }
+    }
+
+    /// Lists the engine's contexts / connections for Settings; only while that page is open, and never for nerdctl.
+    fn fetch_conns(&mut self, ctx: &egui::Context) {
+        if self.tab != Tab::Settings || self.detecting || engine() == Engine::Nerdctl { return; }
+        self.conns = None;
+        let (tx, ctx, e) = (self.tx.clone(), ctx.clone(), engine());
+        std::thread::spawn(move || {
+            let _ = tx.send(Msg::Conns(e, podman::connections()));
+            ctx.request_repaint();
+        });
     }
 
     /// Once per launch, after the engine is known, off the UI thread; failures (offline, rate limit) are silent.
@@ -413,7 +433,9 @@ impl App {
                     self.detecting = false;
                     self.force = true;
                     self.check_update(ctx);
+                    self.fetch_conns(ctx);
                 }
+                Msg::Conns(e, r) => if e == engine() { self.conns = Some(r); },
                 Msg::Text(title, r) => {
                     if let Some(v) = self.viewer.as_mut().filter(|v| v.title == title) {
                         v.text = r.unwrap_or_else(|e| e);
@@ -552,6 +574,8 @@ impl eframe::App for App {
                         cell(ui, t("running"), tot.n.to_string());
                     }
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        let conn = podman::connection();
+                        if !conn.is_empty() { ui.label(RichText::new(tf!("Connection: {name}", name = conn)).color(accent(dark))).on_hover_text(t("Every command goes to this connection; change it in Settings")); }
                         if self.busy > 0 { ui.spinner(); ui.label(t("Working…")); }
                         match &self.status {
                             Some((ok, m, _)) => {
@@ -696,7 +720,7 @@ impl eframe::App for App {
         self.dialogs(&ctx);
         if let Some(a) = act { self.apply(&ctx, a); }
         if let Some(p) = toggle_theme { self.cfg.theme = p; apply_theme(&ctx, p); self.cfg.save(); }
-        if let Some(t) = switch { self.tab = t; self.filter.clear(); self.force = true; self.fetching = false; }
+        if let Some(t) = switch { self.tab = t; self.filter.clear(); self.force = true; self.fetching = false; self.fetch_conns(&ctx); }
     }
 }
 
@@ -707,6 +731,7 @@ impl App {
         let mut reset = false;
         let mut test = false;
         let mut repick = false;
+        let mut refetch = false;
         let mut set_theme: Option<egui::ThemePreference> = None;
         let mut set_zoom: Option<f32> = None;
 
@@ -763,6 +788,7 @@ impl App {
                         // A path belongs to one engine, so an explicit switch drops it.
                         self.cfg.engine = key.into();
                         self.cfg.path.clear();
+                        self.cfg.connection.clear(); // a context or connection belongs to one engine too
                         self.path_edit.clear();
                         changed = true;
                         repick = true;
@@ -783,6 +809,33 @@ impl App {
                 }
                 if action(ui, t("Test"), &tf!("Run {cli} --version", cli = cli), Tone::Neutral) { test = true; }
             });
+            if engine() != Engine::Nerdctl {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(t("Connection"));
+                    match &self.conns {
+                        None => { ui.label(RichText::new(t("Loading…")).weak()); }
+                        Some(Err(e)) => { ui.label(RichText::new(tf!("Could not list connections: {error}", error = e.lines().next().unwrap_or(""))).color(RED)); }
+                        Some(Ok(list)) => {
+                            if list.is_empty() && self.cfg.connection.is_empty() { ui.label(RichText::new(t("No connections found")).weak()); }
+                            for c in list {
+                                // The engine's own default is stored as "" so no flag is passed at all.
+                                let on = if self.cfg.connection.is_empty() { c.default } else { c.name == self.cfg.connection };
+                                if ui.selectable_label(on, &c.name).clicked() && !on {
+                                    self.cfg.connection = if c.default { String::new() } else { c.name.clone() };
+                                    changed = true;
+                                    repick = true;
+                                }
+                            }
+                            // A stored name the engine no longer lists stays selected, so Tender never quietly moves to another host.
+                            if !self.cfg.connection.is_empty() && !list.iter().any(|c| c.name == self.cfg.connection) {
+                                let _ = ui.selectable_label(true, tf!("{name} (missing)", name = self.cfg.connection));
+                            }
+                        }
+                    }
+                    if action(ui, t("Refresh"), t("Reload the list"), Tone::Neutral) { refetch = true; }
+                });
+                ui.label(RichText::new(t("Every command Tender runs goes to this one. The engine's own default is never changed.")).weak().small());
+            }
             let exe = if cfg!(windows) { format!("{cli}.exe") } else { cli.to_string() };
             let needs = match engine() {
                 Engine::Podman => t("Tender only needs the Podman CLI; the Podman Desktop app is not required."),
@@ -814,6 +867,7 @@ impl App {
         if let Some(z) = set_zoom { self.cfg.zoom = z; ctx.set_zoom_factor(z); changed = true; }
         if changed { self.cfg.save(); }
         if repick { self.pick_engine(&ctx); }
+        if refetch { self.fetch_conns(&ctx); }
         if test { self.exec(&ctx, vec!["--version".into()], String::new()); }
     }
 }
@@ -1013,6 +1067,12 @@ mod tests {
         assert_eq!((theme("{}"), theme("null"), theme(r#"{"theme":7,"dark":"yes"}"#), theme(r#"{"theme":"blue"}"#)), (System, System, System, System));
         assert_eq!(theme(r#"{"theme":"blue","dark":false}"#), Light);
         for p in [System, Dark, Light] { assert_eq!(theme(&format!(r#"{{"theme":"{}"}}"#, theme_name(p))), p); }
+    }
+
+    #[test]
+    fn settings_connection_defaults_to_the_engines_own() {
+        let conn = |j: &str| Settings::from_json(&serde_json::from_str(j).unwrap()).connection;
+        assert_eq!((conn(r#"{"connection":"work"}"#), conn("{}"), conn("null"), conn(r#"{"connection":7}"#)), ("work".into(), "".into(), "".into(), "".into()));
     }
 
     #[test]

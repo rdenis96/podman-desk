@@ -128,7 +128,36 @@ fn base(bin: String) -> Command {
     c
 }
 
-fn cmd() -> Command { base(bin()) }
+static CONN: std::sync::RwLock<String> = std::sync::RwLock::new(String::new());
+
+/// The Docker context or Podman connection Tender talks to; empty means the engine's own default.
+pub fn set_connection(name: &str) {
+    *CONN.write().unwrap() = name.to_string();
+}
+
+/// What goes right after the binary to aim a command at connection `name`. Nerdctl has none, so it ignores the setting.
+pub fn conn_args(e: Engine, name: &str) -> Vec<String> {
+    match (e, name) {
+        (_, "") | (Engine::Nerdctl, _) => vec![],
+        (Engine::Docker, n) => vec!["--context".into(), n.into()],
+        (Engine::Podman, n) => vec!["--connection".into(), n.into()],
+    }
+}
+
+/// The connection in use right now ("" for the default, and always for nerdctl).
+pub fn connection() -> String {
+    let n = CONN.read().unwrap().clone();
+    if conn_args(engine(), &n).is_empty() { String::new() } else { n }
+}
+
+/// The one place an engine command is built (lists, actions, logs, the shell launcher): the connection flag goes in here.
+fn engine_cmd(bin: String) -> Command {
+    let mut c = base(bin);
+    c.args(conn_args(engine(), &CONN.read().unwrap()));
+    c
+}
+
+fn cmd() -> Command { engine_cmd(bin()) }
 
 pub fn is_wsl() -> bool { wsl_words(&bin()).is_some() }
 
@@ -270,6 +299,32 @@ pub fn run_within(args: &[&str], secs: u64) -> Result<String, String> {
 /// How long a list or stats query may take.
 pub fn query(args: &[&str]) -> Result<String, String> { run_within(args, 30) }
 
+/// A Docker context or a Podman connection, as Settings lists them. `default` is the one the engine uses when nothing is passed.
+pub struct Conn { pub name: String, pub default: bool }
+
+/// Docker prints one JSON object per line (`Current`), Podman an array (`Default`).
+pub fn parse_connections(text: &str) -> Vec<Conn> {
+    let rows: Vec<Value> = match serde_json::from_str::<Value>(text.trim()) {
+        Ok(Value::Array(a)) => a,
+        _ => text.lines().filter_map(|l| serde_json::from_str(l.trim()).ok()).collect(),
+    };
+    rows.iter().filter(|r| !s(r, "Name").is_empty())
+        .map(|r| Conn { name: s(r, "Name").to_string(), default: r["Current"].as_bool().or(r["Default"].as_bool()).unwrap_or(false) }).collect()
+}
+
+/// Lists the engine's contexts / connections. Run without the connection flag: it is the list the flag is chosen from.
+pub fn connections() -> Result<Vec<Conn>, String> {
+    let args: &[&str] = match engine() {
+        Engine::Docker => &["context", "ls", "--format", "{{json .}}"],
+        Engine::Podman => &["system", "connection", "ls", "--format", "json"],
+        Engine::Nerdctl => return Ok(vec![]),
+    };
+    match output_within(base(bin()).args(args), 10).map_err(not_found)? {
+        Some(out) => text_of(out).map(|t| parse_connections(&t)),
+        None => Err(tf!("{cli} did not answer within {secs} s", cli = engine().cli(), secs = 10)),
+    }
+}
+
 /// Volume name -> (size in bytes, containers using it).
 pub type Usage = std::collections::HashMap<String, (u64, u64)>;
 
@@ -367,11 +422,11 @@ pub fn logs(id: &str) -> Result<String, String> {
 pub fn open_shell(id: &str) -> Result<(), String> {
     run(&["exec", id, "sh", "-c", "true"]).map_err(|e| tf!("Cannot open a shell: {error}", error = e))?;
     #[cfg(target_os = "macos")]
-    { mac_terminal(&shell_line(&bin(), id)) }
+    { mac_terminal(&shell_line(&bin(), &conn_args(engine(), &CONN.read().unwrap()), id)) }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        let mut c = base(bin());
+        let mut c = engine_cmd(bin());
         c.args(["exec", "-it", id, "sh", "-c", SHELL_PICK]);
         c.creation_flags(0x0000_0010); // CREATE_NEW_CONSOLE; no cmd.exe, so paths with spaces are fine
         c.spawn().map(|_| ()).map_err(|e| tf!("Cannot start {cli}: {error}", cli = engine().cli(), error = e))
@@ -387,8 +442,9 @@ const SHELL_PICK: &str = "command -v bash >/dev/null 2>&1 && exec bash || exec s
 fn sh_quote(s: &str) -> String { format!("'{}'", s.replace('\'', "'\\''")) }
 
 #[cfg(any(test, target_os = "macos"))]
-fn shell_line(bin: &str, id: &str) -> String {
-    format!("{} exec -it {} sh -c {}", sh_quote(bin), sh_quote(id), sh_quote(SHELL_PICK))
+fn shell_line(bin: &str, conn: &[String], id: &str) -> String {
+    let conn: String = conn.iter().map(|a| format!("{} ", sh_quote(a))).collect();
+    format!("{} {conn}exec -it {} sh -c {}", sh_quote(bin), sh_quote(id), sh_quote(SHELL_PICK))
 }
 
 /// AppleScript that opens a new Terminal window running `line`.
@@ -757,13 +813,31 @@ mod tests {
     #[test]
     fn mac_terminal_command_is_quoted() {
         assert_eq!(sh_quote("it's"), "'it'\\''s'");
-        let l = shell_line("/opt/homebrew/bin/podman", "abc123");
+        let l = shell_line("/opt/homebrew/bin/podman", &[], "abc123");
         assert!(l.starts_with("'/opt/homebrew/bin/podman' exec -it 'abc123' sh -c 'command -v bash"));
         // A hostile name must stay one quoted word, and AppleScript quotes/backslashes must be escaped.
-        let evil = shell_line("p", "x'; rm -rf ~; '");
+        let evil = shell_line("p", &[], "x'; rm -rf ~; '");
         assert!(evil.contains("'x'\\''; rm -rf ~; '\\'''"));
         assert_eq!(terminal_script("echo \"a\\b\""), "tell application \"Terminal\"\nactivate\ndo script \"echo \\\"a\\\\b\\\"\"\nend tell");
         assert!(MAC_DIRS.contains(&"/opt/homebrew/bin"));
+        assert!(shell_line("docker", &conn_args(Engine::Docker, "work"), "abc").starts_with("'docker' '--context' 'work' exec -it 'abc'"));
+    }
+
+    #[test]
+    fn the_connection_flag_follows_the_engine() {
+        assert!(conn_args(Engine::Docker, "").is_empty() && conn_args(Engine::Podman, "").is_empty());
+        assert_eq!(conn_args(Engine::Docker, "work"), ["--context", "work"]);
+        assert_eq!(conn_args(Engine::Podman, "remote"), ["--connection", "remote"]);
+        assert!(conn_args(Engine::Nerdctl, "work").is_empty(), "nerdctl has no connections");
+    }
+
+    #[test]
+    fn connections_are_read_from_docker_lines_and_podman_arrays() {
+        let d = parse_connections("{\"Current\":false,\"Name\":\"work\"}\n{\"Current\":true,\"Name\":\"default\"}\n");
+        assert_eq!(d.iter().map(|c| (c.name.as_str(), c.default)).collect::<Vec<_>>(), [("work", false), ("default", true)]);
+        let p = parse_connections(r#"[{"Name":"m1","URI":"ssh://x","Default":false},{"Name":"m1-root","Default":true}]"#);
+        assert_eq!(p.iter().map(|c| (c.name.as_str(), c.default)).collect::<Vec<_>>(), [("m1", false), ("m1-root", true)]);
+        assert!(parse_connections("").is_empty() && parse_connections("[]").is_empty());
     }
 
     #[test]
@@ -932,6 +1006,7 @@ mod fake_engine {
         let log = dir.join("calls.log");
         let _ = std::fs::remove_file(&log);
         set_binary(copy.to_str().unwrap());
+        set_connection("");
         set_engine(detect());
         assert_eq!(engine(), e, "engine detected from the CLI's file name");
         log
@@ -957,6 +1032,8 @@ mod fake_engine {
         assert_eq!(i.len(), 1, "two tags of one image merge");
         assert_eq!(i[0]["Names"], serde_json::json!(["demo-tender/alpine:extra", "alpine:3.21"]));
         assert_eq!(s(&rows(&["volume", "ls", "--format", "json"])[0], "Name"), "demo-tender-vol");
+        let c = connections().unwrap();
+        assert_eq!((c[0].name.as_str(), c[0].default), ("default", true));
         let n = rows(&["network", "ls", "--format", "json"]);
         assert_eq!((n[0]["subnets"][0]["subnet"].as_str(), n[1]["subnets"][0]["subnet"].as_str()), (Some("172.17.0.0/16"), Some("172.18.0.0/16")));
         assert!(rows(&["pod", "ps", "--format", "json"]).is_empty());
@@ -974,7 +1051,13 @@ mod fake_engine {
         let (a, b) = ("e2a08522a7c16d5d3237b9e56ff1721ea60e8438336842aa4a25bfe60a76f59c", "f53c2f42cce1470e7f0044222e5a551ce91a9788672b5764729df9819d5a79b0");
         assert_eq!(rm(&[a, b]).unwrap(), format!("{a}\n{b}"));
         assert_eq!(rm(&["missing"]).unwrap_err(), "Error response from daemon: No such container: missing");
+        // With a context chosen, `--context <name>` is the first argument of every command, logs included.
+        set_connection("work");
+        let _ = (run(&["ps"]), query(&["info"]), logs("x"), connections());
+        set_connection("");
         let calls = std::fs::read_to_string(log).unwrap();
+        assert!(calls.contains("--context work ps\n") && calls.contains("--context work info\n") && calls.contains("--context work logs --tail 500 -t x\n"), "{calls}");
+        assert!(calls.contains("\ncontext ls --format {{json .}}\n") && !calls.contains("--context work context"), "the list is read without the flag: {calls}");
         assert_eq!(calls.matches("system df -v --format {{json .}}\n").count(), 1, "the reuse made no second df: {calls}");
         assert!(calls.contains(&format!("rm -f -v {a} {b}\n")) && calls.contains("rm -f -v missing\n"), "{calls}");
     }
@@ -994,6 +1077,9 @@ mod fake_engine {
         assert_eq!(parse_stats(&json(&["stats", "--no-stream", "--format", "json"]).unwrap())[0].id, "6f2715e9e867");
         // nerdctl exits 0 with empty stdout for `rm -f` of a missing container: that is reported, not shown as done.
         assert_eq!(run(&["rm", "-f", "-v", "missing"]).unwrap_err(), "Nothing was removed: the container is already gone");
+        set_connection("work");
+        assert_eq!((query(&["--version"]).is_ok(), connection()), (true, String::new()), "nerdctl ignores the setting: the call with no flag has a fixture");
+        set_connection("");
     }
 
     #[test]
