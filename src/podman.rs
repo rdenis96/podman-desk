@@ -237,19 +237,29 @@ fn engine_of_path(p: &str) -> Option<Engine> {
 }
 
 /// Picks the engine for "Auto": the one a custom path names, else the first installed CLI that can actually reach its engine, else the first installed one.
-pub fn detect() -> Engine {
-    if let Some(e) = engine_of_path(&BIN.read().unwrap()) { return e; }
+/// Also returns the command to `set_binary` when only a CLI inside WSL reached one. Changes nothing itself, so a
+/// detection that the user overtook (by picking an engine) can be dropped.
+pub fn detect_engine() -> (Engine, Option<String>) {
+    if let Some(e) = engine_of_path(&BIN.read().unwrap()) { return (e, None); }
     let installed: Vec<Engine> = Engine::ALL.into_iter().filter(|e| works(*e, &["--version"])).collect();
-    if let Some(e) = installed.iter().copied().find(|e| works(*e, &["ps"])) { return e; }
+    if let Some(e) = installed.iter().copied().find(|e| works(*e, &["ps"])) { return (e, None); }
     // Nothing on Windows reaches an engine: a CLI inside the default WSL distro may (Docker Engine or nerdctl installed in Ubuntu).
     #[cfg(windows)]
     if BIN.read().unwrap().is_empty() {
         for e in Engine::ALL {
             let line = format!("wsl {}", e.cli());
-            if base(line.clone()).args(["ps"]).output().is_ok_and(|o| o.status.success()) { set_binary(&line); return e; }
+            if base(line.clone()).args(["ps"]).output().is_ok_and(|o| o.status.success()) { return (e, Some(line)); }
         }
     }
-    installed.first().copied().unwrap_or(Engine::Podman)
+    (installed.first().copied().unwrap_or(Engine::Podman), None)
+}
+
+/// `detect_engine`, applied at once (tests).
+#[cfg(test)]
+pub fn detect() -> Engine {
+    let (e, bin) = detect_engine();
+    if let Some(b) = bin { set_binary(&b); }
+    e
 }
 
 /// The start of `not_found`'s message, in the active language: how the UI tells "no CLI at all" from "a CLI with no engine".
