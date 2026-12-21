@@ -931,7 +931,8 @@ fn modal<R>(ctx: &egui::Context, key: &str, width: f32, title: &str, body: impl 
             ui.spacing_mut().item_spacing.y = 8.0;
             ui.label(semi(title, 17.0));
             ui.add_space(4.0);
-            body(ui)
+            // Scrolls when taller than the window (Run form at 760x480 and 150%), so its buttons stay reachable.
+            egui::ScrollArea::vertical().max_height((ctx.content_rect().height() - 120.0).max(120.0)).auto_shrink([false, true]).show(ui, body).inner
         })
 }
 
@@ -1032,7 +1033,7 @@ impl App {
             };
             let leave = if cfg!(windows) { tf!("Leave empty to find {cli} automatically, or give the full path to {exe}, or a command for a CLI inside WSL such as wsl -d Ubuntu -u root {cli}.", cli = cli, exe = exe) } else { tf!("Leave empty to find {cli} automatically, or give the full path to {exe}.", cli = cli, exe = exe) };
             setting_block(ui, t("Executable"), &format!("{needs} {leave}"), |ui| {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     let w = (ui.available_width() - 170.0).clamp(120.0, 420.0);
                     input(ui, &mut self.path_edit, &tf!("{cli}  (found automatically)", cli = cli), w);
                     if action(ui, t("Apply"), &tf!("Use this {cli} executable", cli = cli), Tone::Primary) {
