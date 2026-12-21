@@ -108,7 +108,7 @@ Pick a Docker context or Podman connection in Settings. Tender sends every comma
 <details>
 <summary>More screenshots</summary>
 
-![System page with VM resources, container totals and history](docs/system.png)
+![System page with engine details, VM CPU and memory meters, and live container totals](docs/system.png)
 
 ![Light theme](docs/containers-light.png)
 
@@ -152,7 +152,7 @@ Bug reports, ideas and pull requests are welcome.
 - **Found a bug or have an idea?** [Open an issue](https://github.com/rdenis96/tender/issues). For bugs, include your OS, the engine and its version (`podman --version`, `docker --version` or `nerdctl --version`), and what you expected to happen.
 - **Want to change code?** Fork the repo and open a pull request against `main`. The CI build (tests on Windows and macOS) must pass. `main` is protected, so all changes go through pull requests.
 - **Want to translate Tender?** The interface is English today and ready for translations: see the instructions at the top of [`src/i18n.rs`](src/i18n.rs).
-- **Found a security issue?** Please don't post the details publicly. Open an issue asking for a private contact, and leave the details out.
+- **Found a security issue?** Please report it privately through [GitHub security advisories](https://github.com/rdenis96/tender/security/advisories/new), not in a public issue.
 
 <details>
 <summary>Releasing (maintainers)</summary>
