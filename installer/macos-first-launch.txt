@@ -1,0 +1,22 @@
+Installing Tender
+
+1. Drag Tender onto the Applications folder in this window.
+2. Open Tender from Applications.
+
+If macOS says Tender "cannot be opened" or "is damaged"
+
+Tender is free and open source, but it is not signed with a paid Apple developer ID, so macOS blocks it the first time. To allow it:
+
+1. Try to open Tender once, and close the warning.
+2. Open System Settings > Privacy & Security.
+3. Scroll down to the message about Tender and click "Open Anyway", then confirm.
+
+You only need to do this once. Or run this in Terminal instead:
+
+    xattr -dr com.apple.quarantine /Applications/Tender.app
+
+To skip all of this next time, install with one line in Terminal:
+
+    curl -fsSL https://raw.githubusercontent.com/rdenis96/tender/main/install.sh | sh
+
+Source code and help: https://github.com/rdenis96/tender
