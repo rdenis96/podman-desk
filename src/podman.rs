@@ -619,7 +619,7 @@ pub fn check_update() -> Result<Update, String> {
         c.creation_flags(0x0800_0000);
     }
     let out = c
-        .args(["-sL", "-m", "10", "-H", "User-Agent: tender", &format!("https://api.github.com/repos/{}/releases/latest", release_repo(e))])
+        .args(["-sL", "--proto", "=https", "--tlsv1.2", "-m", "10", "-H", "User-Agent: tender", &format!("https://api.github.com/repos/{}/releases/latest", release_repo(e))])
         .output()
         .map_err(|e| format!("update check needs curl: {e}"))?;
     let v: Value = serde_json::from_slice(&out.stdout).map_err(|_| "could not reach GitHub to check for updates".to_string())?;

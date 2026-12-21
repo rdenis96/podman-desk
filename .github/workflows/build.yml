@@ -15,8 +15,8 @@ jobs:
     permissions:
       contents: write # only used to attach the zip to a release on tags
     steps:
-      - uses: actions/checkout@v4
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - run: cargo test --locked
       - run: cargo build --release --locked
       - name: Check the exe has its icon
@@ -32,7 +32,7 @@ jobs:
           New-Item -ItemType Directory dist | Out-Null
           Copy-Item target/release/tender.exe, install.ps1, README.md, LICENSE dist/
           Compress-Archive dist/* tender-windows.zip
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         continue-on-error: true # the account's artifact storage quota can be full; releases do not need it
         with:
           name: tender-windows
@@ -42,18 +42,19 @@ jobs:
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }} # via env, never spliced into the script
         # Both OS jobs run this; whichever is first creates the release, the other uploads into it.
         run: |
-          gh release create "${{ github.ref_name }}" tender-windows.zip --generate-notes --title "${{ github.ref_name }}"
-          if ($LASTEXITCODE -ne 0) { gh release upload "${{ github.ref_name }}" tender-windows.zip --clobber }
+          gh release create "$env:TAG" tender-windows.zip --generate-notes --title "$env:TAG"
+          if ($LASTEXITCODE -ne 0) { gh release upload "$env:TAG" tender-windows.zip --clobber }
 
   macos:
     runs-on: macos-latest
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
       - run: cargo test --locked
       - name: Build both architectures
@@ -99,7 +100,7 @@ jobs:
           codesign --verify --deep --strict "$APP"
           ditto -c -k --keepParent dist/Tender.app tender-macos.zip
           ls -l tender-macos.zip
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         continue-on-error: true
         with:
           name: tender-macos
@@ -108,6 +109,7 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }} # via env, never spliced into the script
         run: |
-          gh release create "${{ github.ref_name }}" tender-macos.zip --generate-notes --title "${{ github.ref_name }}" \
-            || gh release upload "${{ github.ref_name }}" tender-macos.zip --clobber
+          gh release create "$TAG" tender-macos.zip --generate-notes --title "$TAG" \
+            || gh release upload "$TAG" tender-macos.zip --clobber
