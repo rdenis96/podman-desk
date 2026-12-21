@@ -98,7 +98,8 @@ fn paint_row(ui: &mut egui::Ui, mut r: Row, actions: impl FnOnce(&mut egui::Ui, 
     }
     if let Some(on) = r.check.take() {
         let at = Rect::from_center_size(pos2(x + 8.0, cy), vec2(16.0, 16.0));
-        ui.scope_builder(egui::UiBuilder::new().max_rect(at), |ui| { check_box(ui, on); });
+        // A child, not scope_builder: scope_builder would move this ui's cursor back up to the box's bottom.
+        check_box(&mut ui.new_child(egui::UiBuilder::new().max_rect(at)), on);
         x += 26.0;
     }
     if let Some(c) = r.dot {

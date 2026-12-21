@@ -602,9 +602,9 @@ impl eframe::App for App {
             let full = self.force || !self.data.contains_key(&self.tab);
             self.force = false;
             self.fetch(&ctx, full);
-            // The footer totals live on every tab, but only Containers and System need them fresh.
+            // The sidebar pulse lives on every tab, but only Containers and System need it fresh.
             let hot = matches!(self.tab, Tab::Containers | Tab::System);
-            if !self.stats_fetching && (hot || self.last_stats.elapsed() >= Duration::from_secs(15)) { self.fetch_stats(&ctx); }
+            if !self.stats_fetching && (hot || self.hist.is_empty() || self.last_stats.elapsed() >= Duration::from_secs(15)) { self.fetch_stats(&ctx); }
         }
         ctx.request_repaint_after(Duration::from_secs(1));
 
