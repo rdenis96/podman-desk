@@ -6,8 +6,8 @@
 
 You don't need a terminal, and you don't need Podman Desktop or Docker Desktop. If the CLI is installed, Tender works.
 
-- **Small**: one native executable of about 5 MB, written in Rust with [egui](https://github.com/emilk/egui).
-- **Light**: about 75 MB of memory at idle on Windows. It only polls the engine while its window is focused.
+- **Small**: one native executable of about 7 MB, written in Rust with [egui](https://github.com/emilk/egui).
+- **Light**: about 80 MB of memory on Windows. It only polls the engine while its window is focused.
 - **Works with your engine**: Podman, Docker (including Docker Desktop, Colima, OrbStack and Rancher Desktop in moby mode) and nerdctl (including Finch, Lima and Rancher Desktop in containerd mode).
 - **Free and open source** under the MIT license.
 
