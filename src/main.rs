@@ -1279,7 +1279,9 @@ fn main() -> eframe::Result {
         viewport: egui::ViewportBuilder::default()
             .with_title("Tender")
             .with_inner_size([1100.0, 700.0])
-            .with_min_inner_size([760.0, 480.0]),
+            .with_min_inner_size([760.0, 480.0])
+            // Without this, eframe shows its own logo in the title bar and taskbar.
+            .with_icon(std::sync::Arc::new(egui::IconData { rgba: tray::icon_rgba(64), width: 64, height: 64 })),
         ..Default::default()
     };
     eframe::run_native("Tender", options, Box::new(|cc| Ok(Box::new(App::new(cc)))))
