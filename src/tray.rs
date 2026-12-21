@@ -6,18 +6,39 @@ use std::sync::mpsc::Sender;
 
 pub enum Cmd { Open, StopAll, Quit }
 
-/// A rounded square in the accent colour with a white T, `n` x `n` pixels, RGBA.
+/// The sidebar logo as an `n` x `n` RGBA image: a sea-glass rounded square (lighter at the top) with the white boat of
+/// `icons::Icon::Hull`, in the same units. Used for the tray, the window, and (via `write_app_icon`) icon.png / icon.ico.
 pub fn icon_rgba(n: u32) -> Vec<u8> {
-    let (acc, f) = ([79u8, 70, 229], n as f32 / 32.0);
-    let (m, r) = (2.0 * f, 7.0 * f);
+    let (top, bottom) = ([45.0f32, 212.0, 191.0], [14.0f32, 148.0, 136.0]);
+    let half = n as f32 / 2.0;
+    let m = n as f32 / 32.0; // margin, so the square does not touch the edge
+    let r = (half - m) * 0.57; // corner radius: 8 of the sidebar logo's 28
+    let k = (half - m) / 12.45; // pixels per icon unit: the hull is drawn 18 wide on the 28 square
+    let inside = |x: f32, y: f32| -> (bool, bool) {
+        let d = ((x - half).abs() - (half - m - r)).max(0.0).hypot(((y - half).abs() - (half - m - r)).max(0.0));
+        let (u, v) = ((x - half) / k, (y - half) / k);
+        // Hull: trapezoid; mast: 1.5 wide; sail: triangle right of the mast.
+        let hull = (0.5..=4.5).contains(&v) && u.abs() <= 6.5 - 2.5 * (v - 0.5) / 4.0;
+        let mast = u.abs() <= 0.75 && (-6.0..=0.5).contains(&v);
+        let sail = u >= 0.8 && (-6.0..=-1.2).contains(&v) && u <= 0.8 + 4.0 * (v + 6.0) / 4.8;
+        (d <= r, hull || mast || sail)
+    };
     let mut px = Vec::with_capacity((n * n * 4) as usize);
     for y in 0..n {
+        let t = y as f32 / n as f32;
+        let bg: Vec<f32> = (0..3).map(|i| top[i] + (bottom[i] - top[i]) * t).collect();
         for x in 0..n {
-            let (cx, cy) = (x as f32 + 0.5, y as f32 + 0.5);
-            // Distance from the square inset by the corner radius: inside the rounded shape when at most r.
-            let d = ((cx - n as f32 / 2.0).abs() - (n as f32 / 2.0 - m - r)).max(0.0).hypot(((cy - n as f32 / 2.0).abs() - (n as f32 / 2.0 - m - r)).max(0.0));
-            let tee = (cy > 8.0 * f && cy < 12.0 * f && cx > 8.0 * f && cx < 24.0 * f) || (cy >= 12.0 * f && cy < 25.0 * f && cx > 14.0 * f && cx < 18.0 * f);
-            px.extend(if d > r { [0, 0, 0, 0] } else if tee { [255, 255, 255, 255] } else { [acc[0], acc[1], acc[2], 255] });
+            // 4 x 4 samples per pixel for smooth edges.
+            let (mut cov, mut ink) = (0.0f32, 0.0f32);
+            for sy in 0..4 {
+                for sx in 0..4 {
+                    let (sq, glyph) = inside(x as f32 + (sx as f32 + 0.5) / 4.0, y as f32 + (sy as f32 + 0.5) / 4.0);
+                    if sq { cov += 1.0 / 16.0; if glyph { ink += 1.0 / 16.0; } }
+                }
+            }
+            let w = if cov > 0.0 { ink / cov } else { 0.0 };
+            let c = |i: usize| (bg[i] + (255.0 - bg[i]) * w).round() as u8;
+            px.extend([c(0), c(1), c(2), (cov * 255.0).round() as u8]);
         }
     }
     px
@@ -77,13 +98,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn icon_is_a_rounded_square_with_a_t() {
-        let px = icon_rgba(32);
-        let at = |x: usize, y: usize| &px[(y * 32 + x) * 4..][..4];
-        assert_eq!(px.len(), 32 * 32 * 4);
+    fn icon_is_a_rounded_square_with_a_boat() {
+        let px = icon_rgba(64);
+        let at = |x: usize, y: usize| &px[(y * 64 + x) * 4..][..4];
+        assert_eq!(px.len(), 64 * 64 * 4);
         assert_eq!(at(0, 0)[3], 0); // the corner is cut away
-        assert_eq!(at(4, 16), [79, 70, 229, 255]); // the body
-        assert_eq!(at(16, 10), [255, 255, 255, 255]); // the bar of the T
-        assert_eq!(at(16, 20), [255, 255, 255, 255]); // its stem
+        let body = at(6, 32);
+        assert!(body[3] == 255 && body[1] > 150 && body[0] < 60); // sea glass, opaque
+        assert_eq!(at(32, 41), [255, 255, 255, 255]); // the hull
+        assert_eq!(at(32, 26), [255, 255, 255, 255]); // the mast
+        assert_eq!(at(36, 27), [255, 255, 255, 255]); // the sail
+        assert_ne!(at(24, 24), [255, 255, 255, 255]); // left of the mast: no sail
+    }
+
+    /// Writes target/icon-<n>.rgba for the sizes of icon.ico; tools/make-icon.py turns them into icon.png and icon.ico.
+    #[test]
+    #[ignore]
+    fn write_app_icon() {
+        for n in [16, 24, 32, 48, 64, 128, 256] {
+            std::fs::write(format!("{}/target/icon-{n}.rgba", env!("CARGO_MANIFEST_DIR")), icon_rgba(n)).unwrap();
+        }
     }
 }
