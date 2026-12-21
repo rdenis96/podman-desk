@@ -59,7 +59,9 @@ xattr -dr com.apple.quarantine /Applications/Tender.app
 
 ### Updating
 
-Run the installer again: `Tender-Setup.exe` on Windows, or the `curl` line on macOS. Tender is replaced and your settings stay as they are, because they are stored separately. With the zip or the DMG, replace the old app with the new one.
+From version 0.7.0, Tender checks for a new version when it starts. When one is out, a banner offers **Update**, which downloads it, installs it and restarts Tender. This works for the Windows installer and for the macOS app in Applications. You can turn the check off in Settings.
+
+To update by hand, or from 0.6.0 and older, run the installer again: `Tender-Setup.exe` on Windows, or the `curl` line on macOS. It closes a running Tender first, also one in the tray. Your settings stay as they are, because they are stored separately. With the zip or the DMG, replace the old app with the new one.
 
 ## Requirements
 
@@ -99,7 +101,7 @@ You can run Docker Engine (`sudo apt install docker.io`), Podman or nerdctl insi
 
 ### Safe removal with Undo
 
-Removing a container, image, volume or network hides it at once and shows **Undo** for 6 seconds. Only then is it really removed. Removing a container also removes its anonymous volumes; named volumes are kept. The prune buttons always ask first.
+Removing a container, image, volume or network hides it at once and shows **Undo** for 6 seconds. Only then is it really removed. Removing a container also removes its anonymous volumes. Named volumes are kept. The prune buttons always ask first.
 
 ### System page
 
@@ -130,8 +132,8 @@ Pick a Docker context or Podman connection in Settings. Tender sends every comma
 
 Tender has no telemetry, no account and no analytics. It only:
 
-- runs your container CLI on your computer (or in WSL), exactly as you would in a terminal;
-- once per launch, if the update check is on, asks the GitHub API for the latest release of Tender (`rdenis96/tender`) and of your CLI (`containers/podman`, `moby/moby` or `containerd/nerdctl`). This uses `curl` over HTTPS only. A new Tender is downloaded from its GitHub release only when you click Update. Turn it off in Settings to make Tender fully offline;
+- runs your container CLI on your computer (or in WSL), exactly as you would in a terminal.
+- once per launch, if the update check is on, asks the GitHub API for the latest release of Tender (`rdenis96/tender`) and of your CLI (`containers/podman`, `moby/moby` or `containerd/nerdctl`). This uses `curl` over HTTPS only. A new Tender is downloaded from its GitHub release only when you click Update. Turn the check off in Settings to make Tender fully offline.
 - opens links in your browser only when you click them: published ports on `localhost` and GitHub release pages.
 
 ## Where Tender keeps its files
@@ -142,11 +144,11 @@ Tender has no telemetry, no account and no analytics. It only:
 | Window size, position, collapsed groups | `%APPDATA%\Tender\data\app.ron` | `~/Library/Application Support/Tender/app.ron` |
 | Start at sign-in (only when switched on) | `Tender` value under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` | `~/Library/LaunchAgents/com.tender.app.plist` |
 
-To uninstall, turn off Start at sign-in (if you turned it on), then delete the Tender folder (or Tender.app) and the files above.
+To uninstall on Windows, remove Tender from **Settings > Apps** (with the zip, delete its folder). On macOS, turn off Start at sign-in if you turned it on, then delete Tender.app. To also remove your settings, delete the files above.
 
 ## Build from source
 
-You need [Rust](https://rustup.rs) (stable). On Windows also the Visual Studio Build Tools with the C++ workload; on macOS the Xcode command line tools.
+You need [Rust](https://rustup.rs) (stable). On Windows you also need the Visual Studio Build Tools with the C++ workload, and on macOS the Xcode command line tools.
 
 ```sh
 git clone https://github.com/rdenis96/tender.git
@@ -169,7 +171,7 @@ Bug reports, ideas and pull requests are welcome.
 <details>
 <summary>Releasing (maintainers)</summary>
 
-Bump `version` in `Cargo.toml`, merge that through a pull request, then push a tag. CI builds both zips and attaches them to a new GitHub release:
+Bump `version` in `Cargo.toml` (and `Cargo.lock`), merge that through a pull request, then tag the merged commit on `main`. CI builds `Tender-Setup.exe`, `tender-windows.zip`, `Tender.dmg` and `tender-macos.zip` and attaches them to a new GitHub release, which the in-app update check then finds:
 
 ```sh
 git tag vX.Y.Z
