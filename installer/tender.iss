@@ -29,7 +29,8 @@ SolidCompression=yes
 WizardStyle=modern
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
-; Tender may be running (often in the tray) during an upgrade: close it first.
+; Tender may be running (often in the tray) during an upgrade. Closing its window only hides it to the tray,
+; so PrepareToInstall below stops it. CloseApplications stays for anything else holding the files.
 CloseApplications=yes
 RestartApplications=no
 
@@ -56,3 +57,19 @@ Filename: "powershell.exe"; Parameters: "-NoProfile -NonInteractive -Command ""G
 [Registry]
 ; Settings > Start at sign-in writes this value. Remove it with the app so nothing points at a deleted exe.
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: none; ValueName: "Tender"; Flags: uninsdeletevalue
+
+[Code]
+// Stops the installed Tender (only that copy, as the uninstaller does) before files are copied.
+// Without this a Tender in the tray keeps tender.exe open: a silent install fails with exit code 5.
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  Exe: String;
+  Code: Integer;
+begin
+  Exe := ExpandConstant('{app}\tender.exe');
+  StringChangeEx(Exe, '''', '''''', True); // a ' in the path, doubled for the PowerShell string
+  Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
+    '-NoProfile -NonInteractive -Command "Get-Process tender -ErrorAction SilentlyContinue | Where-Object Path -eq ''' + Exe + ''' | Stop-Process -Force; Start-Sleep -Milliseconds 500"',
+    '', SW_HIDE, ewWaitUntilTerminated, Code);
+  Result := '';
+end;
