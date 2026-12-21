@@ -30,24 +30,36 @@ Get the latest version from the **[Releases page](https://github.com/rdenis96/te
 
 ### Windows 10 / 11
 
-1. Download `tender-windows.zip` and unzip it to a folder you'll keep, such as `C:\Tools\Tender`.
-2. Run `tender.exe`.
-3. Optional: right-click `install.ps1` and choose **Run with PowerShell** to add Start menu and Desktop shortcuts.
+Download **[Tender-Setup.exe](https://github.com/rdenis96/tender/releases/latest/download/Tender-Setup.exe)** and run it. It installs for your user only, so it needs no admin rights. It adds Tender to the Start menu (and, if you tick the box, the Desktop), and you can remove it from **Settings > Apps** like any other app.
 
-The exe is not code-signed, so Windows SmartScreen may warn the first time you run it. Choose **More info**, then **Run anyway**.
+The installer is not code-signed, so Windows SmartScreen may warn the first time. Choose **More info**, then **Run anyway**.
+
+Prefer no installer? Download `tender-windows.zip`, unzip it to a folder you'll keep, and run `tender.exe`. Optionally, right-click `install.ps1` and choose **Run with PowerShell** to add Start menu and Desktop shortcuts.
 
 ### macOS 11 or newer (Apple Silicon and Intel)
 
-1. Download `tender-macos.zip`, unzip it, and drag **Tender.app** to Applications.
-2. The app is not signed with an Apple developer ID, so Gatekeeper blocks the first launch. Either right-click Tender.app and choose **Open**, or run this once:
+The easiest way is one line in Terminal. It downloads the latest Tender into Applications and opens it, with no security prompts:
 
-   ```sh
-   xattr -dr com.apple.quarantine /Applications/Tender.app
-   ```
+```sh
+curl -fsSL https://raw.githubusercontent.com/rdenis96/tender/main/install.sh | sh
+```
+
+The script is short, so you can [read it first](install.sh).
+
+Or download **[Tender.dmg](https://github.com/rdenis96/tender/releases/latest/download/Tender.dmg)**, open it, and drag **Tender** onto **Applications**. The app is not signed with a paid Apple developer ID, so macOS blocks the first launch. To allow it:
+
+1. Try to open Tender once, and close the warning.
+2. Open **System Settings > Privacy & Security**, scroll down to the message about Tender, and click **Open Anyway**.
+
+Or run this once in Terminal instead:
+
+```sh
+xattr -dr com.apple.quarantine /Applications/Tender.app
+```
 
 ### Updating
 
-Download the new zip and replace the old files. Your settings are stored separately and stay as they are.
+Run the installer again: `Tender-Setup.exe` on Windows, or the `curl` line on macOS. Tender is replaced and your settings stay as they are, because they are stored separately. With the zip or the DMG, replace the old app with the new one.
 
 ## Requirements
 
