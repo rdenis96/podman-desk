@@ -21,10 +21,12 @@ fn download(url: &str, to: &Path) -> Result<(), String> {
 }
 
 /// The installed tender.exe. Inno Setup puts its uninstaller beside it, never beside the portable copy or a dev build.
+/// It is unins000.exe, or unins001.exe and up when that name was taken.
 #[cfg(windows)]
 fn installed() -> Option<std::path::PathBuf> {
     let exe = std::env::current_exe().ok()?;
-    exe.with_file_name("unins000.exe").exists().then_some(exe)
+    let unins = |n: &str| n.len() == 12 && n.starts_with("unins") && n.ends_with(".exe");
+    std::fs::read_dir(exe.parent()?).ok()?.flatten().any(|e| unins(&e.file_name().to_string_lossy().to_ascii_lowercase())).then_some(exe)
 }
 
 /// .../Tender.app/Contents/MacOS/tender -> .../Tender.app
