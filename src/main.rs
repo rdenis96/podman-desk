@@ -124,7 +124,8 @@ enum Msg {
     /// Generation (see `App::generation`), tab, result, and whether more for this fetch follows (volume sizes).
     Data(u64, Tab, Result<Value, String>, bool),
     Stats(u64, Result<Vec<Stat>, String>),
-    Update(Result<podman::Update, String>),
+    /// Generation, and the engine's update check.
+    Update(u64, Result<podman::Update, String>),
     Upgrading(String),
     Upgraded(Result<String, String>),
     /// A newer Tender, and the result of installing it (on Ok, Tender quits so the new one can start).
@@ -133,7 +134,8 @@ enum Msg {
     /// The result, and the hide-keys of a remove that ran (see `App::settling`); empty for everything else.
     Done(Result<String, String>, Vec<String>),
     Text(String, Result<String, String>),
-    Engine(Engine),
+    /// Generation, Auto's pick, and the WSL command line when that is what reached an engine.
+    Engine(u64, Engine, Option<String>),
     /// The engine they were listed for, and the list.
     Conns(Engine, Result<Vec<podman::Conn>, String>),
     WslStopped(Result<String, String>),
@@ -255,7 +257,7 @@ fn running_ids(list: Option<&Value>) -> Vec<String> {
 
 
 impl App {
-    fn new(cc: &eframe::CreationContext<'_>) -> Self {
+    fn new(cc: &eframe::CreationContext<'_>, instance: Option<std::net::TcpListener>) -> Self {
         let cfg = Settings::load();
         i18n::set(&cfg.lang);
         fonts::install(&cc.egui_ctx);
@@ -263,6 +265,15 @@ impl App {
         cc.egui_ctx.set_zoom_factor(cfg.zoom);
         let (tx, rx) = channel();
         let (tray_tx, tray_rx) = channel();
+        // A second launch connects here: answer it so it knows it is us, then show the window.
+        if let Some(l) = instance {
+            let (tx, ctx) = (tray_tx.clone(), cc.egui_ctx.clone());
+            std::thread::spawn(move || for s in l.incoming().flatten() {
+                let _ = std::io::Write::write_all(&mut &s, INSTANCE_HELLO);
+                let _ = tx.send(tray::Cmd::Open);
+                ctx.request_repaint();
+            });
+        }
         let tray = tray::Tray::new(&cc.egui_ctx, tray_tx);
         let mut app = Self {
             update: None, tender_update: None, installing: false,
@@ -303,9 +314,10 @@ impl App {
             Some(e) => { podman::set_engine(e); podman::keep_wsl_alive(); self.detecting = false; self.check_update(ctx); self.fetch_conns(ctx); }
             None => {
                 self.detecting = true;
-                let (tx, ctx) = (self.tx.clone(), ctx.clone());
+                let (tx, ctx, generation) = (self.tx.clone(), ctx.clone(), self.generation);
                 std::thread::spawn(move || {
-                    let _ = tx.send(Msg::Engine(podman::detect()));
+                    let (e, bin) = podman::detect_engine();
+                    let _ = tx.send(Msg::Engine(generation, e, bin));
                     ctx.request_repaint();
                 });
             }
@@ -333,9 +345,9 @@ impl App {
     fn check_update(&mut self, ctx: &egui::Context) {
         if !self.cfg.check_updates || self.update_checked { return; }
         self.update_checked = true;
-        let (tx, ctx) = (self.tx.clone(), ctx.clone());
+        let (tx, ctx, generation) = (self.tx.clone(), ctx.clone(), self.generation);
         std::thread::spawn(move || {
-            let _ = tx.send(Msg::Update(podman::check_update()));
+            let _ = tx.send(Msg::Update(generation, podman::check_update()));
             ctx.request_repaint();
         });
     }
@@ -470,7 +482,8 @@ impl App {
                     self.hist.push_back((t.cpu, t.mem));
                     if self.hist.len() > 120 { self.hist.pop_front(); }
                 }
-                Msg::Update(r) => self.update = r.ok().filter(|u| u.newer),
+                // From before an engine switch, it would name the old engine's versions under the new one's name.
+                Msg::Update(generation, r) => if generation == self.generation { self.update = r.ok().filter(|u| u.newer); },
                 Msg::TenderUpdate(r) => self.tender_update = r.ok().filter(|u| u.newer),
                 Msg::TenderInstalled(r) => {
                     self.installing = false;
@@ -499,7 +512,10 @@ impl App {
                         Err(e) => self.status = Some((false, e, Instant::now())),
                     }
                 }
-                Msg::Engine(e) => {
+                // A detection the user overtook by picking an engine (or connection) must not undo that pick.
+                Msg::Engine(generation, _, _) if generation != self.generation => {}
+                Msg::Engine(_, e, bin) => {
+                    if let Some(b) = bin { podman::set_binary(&b); }
                     podman::set_engine(e);
                     podman::keep_wsl_alive();
                     self.detecting = false;
@@ -521,22 +537,17 @@ impl App {
 
     /// Ctrl/⌘+F and Esc. Runs before anything is drawn and consumes the keys, so a text field never sees them.
     fn keys(&mut self, ctx: &egui::Context) {
-        let top = ctx.top_layer_id().map(|l| l.id);
-        let is = |k: &str| top == Some(egui::Id::unique(k));
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F)) {
-            // The log window's box only when that window is the one on top; otherwise the list filter.
-            ctx.memory_mut(|m| m.request_focus(egui::Id::unique(if self.viewer.is_some() && is("viewer") { "viewer-find" } else { "filter" })));
+        // Read from Tender's own state, not egui's layer order: that keeps every window ever shown, closed ones included.
+        // A dialog blocks the rest of the window, so at most one is open, and it is above the log window.
+        let dialog = self.confirm.is_some() || self.rename.is_some() || self.run.is_some() || self.machine.is_some() || self.ask.is_some();
+        if !dialog && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F)) {
+            ctx.memory_mut(|m| m.request_focus(egui::Id::unique(if self.viewer.is_some() { "viewer-find" } else { "filter" })));
         }
-        // With no window open, Esc ends a selection.
-        if top.is_none() && !self.selected.is_empty() && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) { self.selected.clear(); }
-        // Esc closes the window on top, one per press.
-        if top.is_some() && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
-            if is("confirm") { self.confirm = None; }
-            else if is("rename") { self.rename = None; }
-            else if is("run") { self.run = None; }
-            else if is("new-machine") { self.machine = None; }
-            else if is("ask-pull") || is("ask-volume") || is("ask-network") { self.ask = None; }
-            else if is("viewer") { self.viewer = None; }
+        // Esc closes the dialog, else the log window, else ends a selection; with none of them it is left to the text fields.
+        if (dialog || self.viewer.is_some() || !self.selected.is_empty()) && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+            if dialog { (self.confirm, self.rename, self.run, self.machine, self.ask) = (None, None, None, None, None); }
+            else if self.viewer.is_some() { self.viewer = None; }
+            else { self.selected.clear(); }
         }
     }
 
@@ -582,11 +593,19 @@ impl eframe::App for App {
             match c {
                 tray::Cmd::Open => for cmd in [egui::ViewportCommand::Visible(true), egui::ViewportCommand::Minimized(false), egui::ViewportCommand::Focus] { ctx.send_viewport_cmd(cmd); },
                 tray::Cmd::StopAll => {
-                    let running = running_ids(self.data.get(&Tab::Containers));
-                    if !running.is_empty() {
-                        let n = running.len();
-                        self.exec(ctx, ["stop".to_string()].into_iter().chain(running).collect(), tf!("Stopped {n} containers", n = n));
-                    }
+                    self.busy += 1;
+                    let (tx, ctx) = (self.tx.clone(), ctx.clone());
+                    std::thread::spawn(move || {
+                        // A fresh list: the one on screen stops refreshing while the window is hidden in the tray.
+                        let r = podman::json(&["ps", "-a", "--format", "json"]).and_then(|v| {
+                            let running = running_ids(Some(&v));
+                            if running.is_empty() { return Ok(t("No containers are running").into()); }
+                            let args: Vec<&str> = std::iter::once("stop").chain(running.iter().map(String::as_str)).collect();
+                            podman::run(&args).map(|_| tf!("Stopped {n} containers", n = running.len()))
+                        });
+                        let _ = tx.send(Msg::Done(r, vec![]));
+                        ctx.request_repaint();
+                    });
                 }
                 // on_exit runs the pending removes.
                 tray::Cmd::Quit => { self.quitting = true; ctx.send_viewport_cmd(egui::ViewportCommand::Close); ctx.request_repaint(); }
@@ -957,8 +976,7 @@ fn seg_row(ui: &mut egui::Ui, label: &str, help: &str, names: &[String], cur: us
     picked
 }
 
-/// A dialog: dimmed backdrop, rounded surface, title. Its area is the same `Id` and the same layer order as the window it replaced,
-/// so `App::keys` finds it with `top_layer_id` and closes it on Esc.
+/// A dialog: dimmed backdrop, rounded surface, title. Esc closes it (see `App::keys`).
 fn modal<R>(ctx: &egui::Context, key: &str, width: f32, title: &str, body: impl FnOnce(&mut egui::Ui) -> R) -> egui::ModalResponse<R> {
     let dark = ctx.theme() == egui::Theme::Dark;
     let p = pal(dark);
@@ -1318,7 +1336,25 @@ impl App {
 /// "1 match" / "3 matches" next to the log search box.
 fn match_label(n: usize) -> String { if n == 1 { t("1 match").into() } else { tf!("{n} matches", n = n) } }
 
+/// One Tender at a time: the first holds this local port, a later launch asks it to show its window and quits.
+const INSTANCE_PORT: u16 = 47_291;
+const INSTANCE_HELLO: &[u8] = b"tender";
+
+/// True when a running Tender answered on INSTANCE_PORT (it then shows its window).
+fn other_instance_answers() -> bool {
+    use std::io::Read;
+    let Ok(mut s) = std::net::TcpStream::connect_timeout(&(std::net::Ipv4Addr::LOCALHOST, INSTANCE_PORT).into(), Duration::from_secs(2)) else { return false };
+    let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+    let mut buf = [0; INSTANCE_HELLO.len()];
+    s.read_exact(&mut buf).is_ok() && buf == INSTANCE_HELLO
+}
+
 fn main() -> eframe::Result {
+    let instance = match std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, INSTANCE_PORT)) {
+        Ok(l) => Some(l),
+        Err(_) if other_instance_answers() => return Ok(()),
+        Err(_) => None, // shortcut: some other program holds the port, so run without the guard
+    };
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Tender")
@@ -1328,7 +1364,7 @@ fn main() -> eframe::Result {
             .with_icon(std::sync::Arc::new(egui::IconData { rgba: tray::icon_rgba(64), width: 64, height: 64 })),
         ..Default::default()
     };
-    eframe::run_native("Tender", options, Box::new(|cc| Ok(Box::new(App::new(cc)))))
+    eframe::run_native("Tender", options, Box::new(move |cc| Ok(Box::new(App::new(cc, instance)))))
 }
 
 #[cfg(test)]
