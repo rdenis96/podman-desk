@@ -610,21 +610,30 @@ fn last_lines(t: &str) -> String {
 pub fn check_update() -> Result<Update, String> {
     #[cfg(windows)]
     if is_wsl() { return wsl_pkg("check", |_| {}).and_then(|l| pkg_update(&l).ok_or_else(|| "unexpected package manager output".into())); }
-    let e = engine();
-    let current = query(&["--version"])?;
+    latest_release(release_repo(engine()), &query(&["--version"])?)
+}
+
+/// curl, without a console window on Windows (curl ships with Windows 10+ and macOS).
+pub fn curl() -> Command {
     let mut c = Command::new(if cfg!(windows) { "curl.exe" } else { "curl" });
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         c.creation_flags(0x0800_0000);
     }
-    let out = c
-        .args(["-sL", "--proto", "=https", "--tlsv1.2", "-m", "10", "-H", "User-Agent: tender", &format!("https://api.github.com/repos/{}/releases/latest", release_repo(e))])
+    c.args(["--proto", "=https", "--tlsv1.2"]);
+    c
+}
+
+/// Compares `current` (any text holding a version) with the latest GitHub release of `repo`.
+pub fn latest_release(repo: &str, current: &str) -> Result<Update, String> {
+    let out = curl()
+        .args(["-sL", "-m", "10", "-H", "User-Agent: tender", &format!("https://api.github.com/repos/{repo}/releases/latest")])
         .output()
         .map_err(|e| format!("update check needs curl: {e}"))?;
     let v: Value = serde_json::from_slice(&out.stdout).map_err(|_| "could not reach GitHub to check for updates".to_string())?;
     let tag = v.get("tag_name").and_then(Value::as_str).ok_or("GitHub did not return a release (rate limited or offline)")?;
-    let (cur, new) = (parse_version(&current).ok_or("unknown CLI version")?, parse_version(tag).ok_or("unknown release tag")?);
+    let (cur, new) = (parse_version(current).ok_or("unknown version")?, parse_version(tag).ok_or("unknown release tag")?);
     Ok(Update {
         current: format!("{}.{}.{}", cur.0, cur.1, cur.2),
         latest: format!("{}.{}.{}", new.0, new.1, new.2),

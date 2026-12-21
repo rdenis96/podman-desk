@@ -5,6 +5,7 @@ mod i18n;
 mod icons;
 mod login;
 mod podman;
+mod selfupdate;
 mod theme;
 mod tray;
 mod views;
@@ -126,6 +127,9 @@ enum Msg {
     Update(Result<podman::Update, String>),
     Upgrading(String),
     Upgraded(Result<String, String>),
+    /// A newer Tender, and the result of installing it (on Ok, Tender quits so the new one can start).
+    TenderUpdate(Result<podman::Update, String>),
+    TenderInstalled(Result<(), String>),
     /// The result, and the hide-keys of a remove that ran (see `App::settling`); empty for everything else.
     Done(Result<String, String>, Vec<String>),
     Text(String, Result<String, String>),
@@ -194,6 +198,9 @@ struct App {
     stats_fetching: bool,
     last_stats: Instant,
     update: Option<podman::Update>,
+    tender_update: Option<podman::Update>,
+    /// Downloading a new Tender: its banner shows a spinner instead of buttons.
+    installing: bool,
     stats: Stats,
     hist: VecDeque<(f64, u64)>,
     busy: usize,
@@ -258,13 +265,21 @@ impl App {
         let (tray_tx, tray_rx) = channel();
         let tray = tray::Tray::new(&cc.egui_ctx, tray_tx);
         let mut app = Self {
-            update: None,
+            update: None, tender_update: None, installing: false,
             tab: Tab::Containers, data: HashMap::new(), filter: String::new(), state_filter: StateFilter::default(), tx, rx,
             last_fetch: Instant::now(), force: true, fetching: false, stats_fetching: false, last_stats: Instant::now(), stats: Stats::new(), hist: VecDeque::new(), busy: 0, status: None,
             offline: None, viewer: None, confirm: None, rename: None, run: None, machine: None, ask: None,
             path_edit: cfg.path.clone(), cfg, detecting: false, update_checked: false, wsl_stopped: None, upgrading: None, conns: None, selected: HashSet::new(), generation: 0, pending: vec![], settling: HashSet::new(), released: HashSet::new(), tray, tray_rx, tray_tip: String::new(), login_on: false, quitting: false,
         };
         app.pick_engine(&cc.egui_ctx);
+        // Tender's own check does not wait for an engine: it matters most when none is found.
+        if app.cfg.check_updates {
+            let (tx, ctx) = (app.tx.clone(), cc.egui_ctx.clone());
+            std::thread::spawn(move || {
+                let _ = tx.send(Msg::TenderUpdate(selfupdate::check()));
+                ctx.request_repaint();
+            });
+        }
         app
     }
 
@@ -456,6 +471,14 @@ impl App {
                     if self.hist.len() > 120 { self.hist.pop_front(); }
                 }
                 Msg::Update(r) => self.update = r.ok().filter(|u| u.newer),
+                Msg::TenderUpdate(r) => self.tender_update = r.ok().filter(|u| u.newer),
+                Msg::TenderInstalled(r) => {
+                    self.installing = false;
+                    match r {
+                        Ok(()) => { self.quitting = true; ctx.send_viewport_cmd(egui::ViewportCommand::Close); }
+                        Err(e) => self.status = Some((false, e, Instant::now())),
+                    }
+                }
                 Msg::Upgrading(l) => self.upgrading = Some(l),
                 Msg::Upgraded(r) => {
                     self.busy = self.busy.saturating_sub(1);
@@ -691,8 +714,19 @@ impl eframe::App for App {
 
         let mut dismiss = false;
         let mut upgrade = false;
+        let (mut tender_later, mut tender_install) = (false, false);
         let mut new_machine = false;
         egui::CentralPanel::default().frame(egui::Frame::new().fill(p.bg).inner_margin(egui::Margin::symmetric(24, 18))).show(ui, |ui| {
+            if self.installing {
+                banner(ui, p.warn, Icon::Refresh, semi(t("Downloading the new Tender…"), 13.0), |ui| { ui.spinner(); });
+            } else if let Some(u) = &self.tender_update {
+                let text = tf!("Tender {latest} is available (you have {current}).", latest = u.latest, current = u.current);
+                banner(ui, p.warn, Icon::Info, RichText::new(text), |ui| {
+                    if action(ui, t("Later"), t("Hide until next launch"), Tone::Neutral) { tender_later = true; }
+                    if selfupdate::can_install() && action(ui, t("Update"), t("Downloads and installs it, then restarts Tender"), Tone::Primary) { tender_install = true; }
+                    if action(ui, t("What's new"), t("Open the release page"), Tone::Neutral) { podman::open_url(&u.url); }
+                });
+            }
             if let Some(l) = &self.upgrading {
                 let text = format!("{}  {}", tf!("Updating {engine}…", engine = engine().label()), l);
                 banner(ui, p.warn, Icon::Refresh, semi(text, 13.0), |ui| { ui.spinner(); });
@@ -823,6 +857,15 @@ impl eframe::App for App {
         if let Some(i) = undo { self.pending.remove(i); }
 
         if dismiss { self.update = None; }
+        if tender_later { self.tender_update = None; }
+        if let Some(u) = tender_install.then(|| self.tender_update.take()).flatten() {
+            self.installing = true;
+            let (tx, ctx) = (self.tx.clone(), ctx.clone());
+            std::thread::spawn(move || {
+                let _ = tx.send(Msg::TenderInstalled(selfupdate::install(&u)));
+                ctx.request_repaint();
+            });
+        }
         if upgrade {
             self.update = None; // hides the button while it runs, so it cannot start twice
             self.busy += 1;
@@ -1002,11 +1045,11 @@ impl App {
             }
             let mut on = self.cfg.check_updates;
             let mut flipped = false;
-            setting_row(ui, &tf!("Check for a new {engine} version when the app starts", engine = engine().label()), t("Contacts github.com once per launch; nothing about your machine or containers is sent."), 38.0, |ui| flipped = toggle(ui, &mut on).changed());
+            setting_row(ui, &tf!("Check for new versions of Tender and {engine} when the app starts", engine = engine().label()), t("Contacts github.com once per launch; nothing about your machine or containers is sent."), 38.0, |ui| flipped = toggle(ui, &mut on).changed());
             if flipped {
                 self.cfg.check_updates = on;
                 changed = true;
-                if !on { self.update = None; }
+                if !on { self.update = None; self.tender_update = None; }
             }
         });
 

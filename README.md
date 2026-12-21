@@ -115,7 +115,7 @@ Pick a Docker context or Podman connection in Settings. Tender sends every comma
 - **Start at sign-in**: an optional switch in Settings, off by default.
 - **Keyboard**: <kbd>Ctrl</kbd>+<kbd>F</kbd> (<kbd>⌘</kbd>+<kbd>F</kbd> on macOS) jumps to the search. <kbd>Esc</kbd> closes the dialog on top or clears the selection.
 - **Themes**: System (follows the OS), dark and light. Interface size and refresh interval are adjustable.
-- **CLI update check** on launch, which you can turn off in Settings.
+- **Update check** on launch for Tender and your CLI, which you can turn off in Settings. When a new Tender is out, its Update button downloads it, installs it and restarts Tender. This works for the Windows installer and the macOS app. The portable zip gets a link to the release instead.
 
 <details>
 <summary>More screenshots</summary>
@@ -131,7 +131,7 @@ Pick a Docker context or Podman connection in Settings. Tender sends every comma
 Tender has no telemetry, no account and no analytics. It only:
 
 - runs your container CLI on your computer (or in WSL), exactly as you would in a terminal;
-- once per launch, if the update check is on, asks the GitHub API for the latest release of your CLI (`containers/podman`, `moby/moby` or `containerd/nerdctl`). This uses `curl` over HTTPS only. Turn it off in Settings to make Tender fully offline;
+- once per launch, if the update check is on, asks the GitHub API for the latest release of Tender (`rdenis96/tender`) and of your CLI (`containers/podman`, `moby/moby` or `containerd/nerdctl`). This uses `curl` over HTTPS only. A new Tender is downloaded from its GitHub release only when you click Update. Turn it off in Settings to make Tender fully offline;
 - opens links in your browser only when you click them: published ports on `localhost` and GitHub release pages.
 
 ## Where Tender keeps its files
