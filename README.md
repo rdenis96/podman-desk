@@ -2,87 +2,160 @@
 
 [![build](https://github.com/rdenis96/tender/actions/workflows/build.yml/badge.svg)](https://github.com/rdenis96/tender/actions/workflows/build.yml) [![release](https://img.shields.io/github/v/release/rdenis96/tender)](https://github.com/rdenis96/tender/releases/latest) [![license: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-A small, fast, native desktop front end for the **Podman, Docker and nerdctl CLIs**, for Windows and macOS. No terminal needed, and no desktop app either: the CLI alone is enough.
-Docker also covers Docker Desktop, Colima, OrbStack and Rancher Desktop (moby); nerdctl also covers Finch, Rancher Desktop (containerd) and Lima.
-Built with Rust and egui: a single small executable (about 5 MB), roughly 75 MB of memory at idle on Windows, and it only polls while the window is focused.
+**A small, fast desktop app for managing containers with the Podman, Docker or nerdctl CLI, on Windows and macOS.**
 
-![Tender showing containers, grouped by compose project, with live CPU, memory and network use](docs/containers.png)
+You don't need a terminal, and you don't need Podman Desktop or Docker Desktop. If the CLI is installed, Tender works.
 
-## Features
+- **Small**: one native executable of about 5 MB, written in Rust with [egui](https://github.com/emilk/egui).
+- **Light**: about 75 MB of memory at idle on Windows. It only polls the engine while its window is focused.
+- **Works with your engine**: Podman, Docker (including Docker Desktop, Colima, OrbStack and Rancher Desktop in moby mode) and nerdctl (including Finch, Lima and Rancher Desktop in containerd mode).
+- **Free and open source** under the MIT license.
 
-- **Containers**: start, stop, restart, rename, remove, logs (follow and search, with a match count), shell (bash or sh), inspect, run from an image. Compose projects and pods are grouped and expandable, and the groups you collapse stay collapsed.
-  - Exit codes on stopped containers, in red only for real failures (not 0, or 137/143 from a stop).
-  - **All / Running / Stopped / Failed** filters with counts. The search also matches published ports.
-  - Published TCP ports open `http://localhost:<port>` in your browser.
-  - **Bulk select**: tick several containers, then Start, Stop or Remove them together.
-  - Start/Stop, Shell and Logs stay on the row; Restart, Info, Rename and Remove sit in its **…** menu.
-- **Remove with Undo**: removing a container, image, volume or network hides it at once and offers **Undo** for 6 seconds, then removes it for real. Removing a container also removes its anonymous volumes; named volumes stay. Prune buttons still ask first.
-- **Live resource use**: CPU, memory, PIDs, network and disk I/O per container, per group, and as totals in the footer.
-- **Images, volumes, networks, pods**: list, create, pull, remove, inspect. Volumes show their size and how many containers use them.
-- **Machines** (Podman): start, stop, create, delete. Pods and Machines show only with Podman.
-- **System**: engine and VM details, CPU and memory meters with history, disk usage, clean-up buttons.
-- **Connections**: pick a Docker context or Podman connection in Settings. Tender then sends every command there, without changing your terminal's default.
-- **Tray icon** (Windows and macOS): the close button hides Tender to the tray. The tray menu opens it again, stops every running container, or quits. Its tooltip shows how many containers are running.
-- **Start at sign-in**: an optional Settings switch, off by default.
-- **Keyboard**: Ctrl+F (⌘F on macOS) jumps to the search, and Esc closes the window on top or clears the selection.
-- **CLI update check** on launch (can be turned off in Settings).
-- System, dark and light themes (System follows the OS), interface size, refresh interval, engine choice (Auto, Podman, Docker, nerdctl), custom CLI path.
+![Tender showing containers grouped by compose project, with live CPU, memory and network use](docs/containers.png)
 
-<details>
-<summary>More screenshots</summary>
+## Contents
 
-![System page with VM resources, container totals and history](docs/system.png)
+- [Download and install](#download-and-install)
+- [Requirements](#requirements)
+- [Features](#features)
+- [Privacy and network access](#privacy-and-network-access)
+- [Where Tender keeps its files](#where-tender-keeps-its-files)
+- [Build from source](#build-from-source)
+- [Contributing](#contributing)
+- [License](#license)
 
-![Light theme](docs/containers-light.png)
+## Download and install
 
-</details>
+Get the latest version from the **[Releases page](https://github.com/rdenis96/tender/releases/latest)**.
 
-## Requirements
+### Windows 10 / 11
 
-- Windows 10/11, or macOS 11 or newer (Apple Silicon and Intel)
-- One of these CLIs installed. With the engine set to Auto (the default), Tender uses the first of Podman, Docker and nerdctl that can reach its engine. It finds the CLI on your PATH (and, on macOS, in the Homebrew, official installer and Docker.app folders), or you can set its path in Settings.
-  - **Podman**: Windows `winget install Podman.CLI`, macOS `brew install podman`. You also need a Podman machine (containers run inside a small VM on both systems): create one from the Machines tab, or run `podman machine init` once.
-  - **Docker**: Windows `winget install Docker.DockerCLI`, macOS `brew install docker`, plus an engine to talk to: Docker Desktop, Colima, OrbStack or Rancher Desktop.
-  - **nerdctl**: Rancher Desktop in containerd mode (Windows and macOS), or see [containerd/nerdctl](https://github.com/containerd/nerdctl). For Finch, set the path to `finch` in Settings.
-  - **Inside WSL, no desktop app** (Windows): Docker Engine (`sudo apt install docker.io`), nerdctl or Podman installed in a WSL distro. With Auto, Tender finds a CLI in your default distro when nothing on Windows reaches an engine; for another distro set the path to a command such as `wsl -d Ubuntu docker`. WSL stops an idle distro and its containers, so Tender keeps that distro running once it starts it, also after Tender closes. The System page has **Stop WSL distro** to shut it down cleanly on demand.
-- No desktop app (Podman Desktop, Docker Desktop's window) is needed. Tender just runs CLI commands for you.
+1. Download `tender-windows.zip` and unzip it to a folder you'll keep, such as `C:\Tools\Tender`.
+2. Run `tender.exe`.
+3. Optional: right-click `install.ps1` and choose **Run with PowerShell** to add Start menu and Desktop shortcuts.
 
-## Install
+The exe is not code-signed, so Windows SmartScreen may warn the first time you run it. Choose **More info**, then **Run anyway**.
 
-### Windows
+### macOS 11 or newer (Apple Silicon and Intel)
 
-1. Download `tender-windows.zip` from the [Releases page](../../releases) and unzip it somewhere permanent.
-2. Run `install.ps1` (right-click, Run with PowerShell) to add Start menu and Desktop shortcuts. Or just run `tender.exe`.
-
-### macOS
-
-1. Download `tender-macos.zip` from the [Releases page](../../releases), unzip it, and drag **Tender.app** to Applications.
-2. The app is not signed with an Apple developer ID, so the first launch is blocked by Gatekeeper. Either right-click Tender.app and choose **Open**, or run once:
+1. Download `tender-macos.zip`, unzip it, and drag **Tender.app** to Applications.
+2. The app is not signed with an Apple developer ID, so Gatekeeper blocks the first launch. Either right-click Tender.app and choose **Open**, or run this once:
 
    ```sh
    xattr -dr com.apple.quarantine /Applications/Tender.app
    ```
 
+### Updating
+
+Download the new zip and replace the old files. Your settings are stored separately and stay as they are.
+
+## Requirements
+
+Tender needs **one** of these CLIs. With the engine set to **Auto** (the default), it uses the first of Podman, Docker and nerdctl that can reach a running engine. It looks on your `PATH` (and on macOS also in the Homebrew, official installer and Docker.app folders). You can also set the engine and the CLI path yourself in Settings.
+
+| Engine | Windows | macOS | Notes |
+|---|---|---|---|
+| **Podman** | `winget install Podman.CLI` | `brew install podman` | Containers run in a small VM. Create one from Tender's **Machines** tab, or run `podman machine init` once. |
+| **Docker** | `winget install Docker.DockerCLI` | `brew install docker` | Also needs an engine: Docker Desktop, Colima, OrbStack or Rancher Desktop. |
+| **nerdctl** | Rancher Desktop (containerd mode) | Rancher Desktop (containerd mode) | Or see [containerd/nerdctl](https://github.com/containerd/nerdctl). For Finch, set the CLI path to `finch` in Settings. |
+
+### Using an engine inside WSL (Windows, no desktop app)
+
+You can run Docker Engine (`sudo apt install docker.io`), Podman or nerdctl inside a WSL distro:
+
+- With **Auto**, Tender finds a CLI in your default distro when nothing on Windows reaches an engine.
+- For another distro, set the CLI path to a command such as `wsl -d Ubuntu docker`.
+- WSL stops idle distros, and their containers with them. So once Tender starts a distro it keeps it running, also after Tender closes. Use **Stop WSL distro** on the System page to shut it down cleanly.
+
+## Features
+
+### Containers
+
+- Start, stop, restart, rename and remove. View logs (follow and search, with a match count), open a shell (bash or sh), inspect, or run a new container from an image.
+- Compose projects and pods are grouped and can be collapsed. Tender remembers which groups you collapsed.
+- **All / Running / Stopped / Failed** filters with counts. The search also matches published ports.
+- Stopped containers show their exit code, in red only for real failures (not 0, and not 137/143 from a normal stop).
+- Click a published TCP port to open `http://localhost:<port>` in your browser.
+- **Bulk select**: tick several containers, then start, stop or remove them together.
+- **Live resource use**: CPU, memory, PIDs, network and disk I/O per container, per group, and as totals.
+
+### Images, volumes, networks, pods and machines
+
+- List, create, pull, remove and inspect images, volumes and networks.
+- Volumes show their size and how many containers use them.
+- **Pods** and **Machines** (start, stop, create, delete) appear when the engine is Podman.
+
+### Safe removal with Undo
+
+Removing a container, image, volume or network hides it at once and shows **Undo** for 6 seconds. Only then is it really removed. Removing a container also removes its anonymous volumes; named volumes are kept. The prune buttons always ask first.
+
+### System page
+
+Engine and VM details, CPU and memory meters with history, disk usage, and clean-up buttons.
+
+### Connections
+
+Pick a Docker context or Podman connection in Settings. Tender sends every command there, without changing the default your terminal uses.
+
+### Comfort
+
+- **Tray icon** (Windows and macOS): closing the window hides Tender to the tray. From the tray menu you can open it again, stop every running container, or quit. The tooltip shows how many containers are running.
+- **Start at sign-in**: an optional switch in Settings, off by default.
+- **Keyboard**: <kbd>Ctrl</kbd>+<kbd>F</kbd> (<kbd>⌘</kbd>+<kbd>F</kbd> on macOS) jumps to the search. <kbd>Esc</kbd> closes the dialog on top or clears the selection.
+- **Themes**: System (follows the OS), dark and light. Interface size and refresh interval are adjustable.
+- **CLI update check** on launch, which you can turn off in Settings.
+
+<details>
+<summary>More screenshots</summary>
+
+![System page with engine details, VM CPU and memory meters, and live container totals](docs/system.png)
+
+![Light theme](docs/containers-light.png)
+
+</details>
+
+## Privacy and network access
+
+Tender has no telemetry, no account and no analytics. It only:
+
+- runs your container CLI on your computer (or in WSL), exactly as you would in a terminal;
+- once per launch, if the update check is on, asks the GitHub API for the latest release of your CLI (`containers/podman`, `moby/moby` or `containerd/nerdctl`). This uses `curl` over HTTPS only. Turn it off in Settings to make Tender fully offline;
+- opens links in your browser only when you click them: published ports on `localhost` and GitHub release pages.
+
+## Where Tender keeps its files
+
+| | Windows | macOS |
+|---|---|---|
+| Settings | `%APPDATA%\Tender\settings.json` | `~/Library/Application Support/Tender/settings.json` |
+| Window size, position, collapsed groups | `%APPDATA%\Tender\data\app.ron` | `~/Library/Application Support/Tender/app.ron` |
+| Start at sign-in (only when switched on) | `Tender` value under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` | `~/Library/LaunchAgents/com.tender.app.plist` |
+
+To uninstall, turn off Start at sign-in (if you turned it on), then delete the Tender folder (or Tender.app) and the files above.
+
 ## Build from source
 
-You need [Rust](https://rustup.rs). On Windows also the Visual Studio Build Tools (C++ workload); on macOS the Xcode command line tools.
+You need [Rust](https://rustup.rs) (stable). On Windows also the Visual Studio Build Tools with the C++ workload; on macOS the Xcode command line tools.
 
 ```sh
+git clone https://github.com/rdenis96/tender.git
+cd tender
 cargo test
-cargo build --release   # target/release/tender  (tender.exe on Windows)
+cargo build --release   # produces target/release/tender (tender.exe on Windows)
 ```
 
-`cargo test` needs no container engine: it builds `examples/fake_engine.rs`, a stand-in CLI that answers from `tests/fixtures/<engine>.txt`, and drives the real backend against it. To cover a new command, add its `> <args>` block to the fixture.
-
-Settings are stored in `%APPDATA%\Tender\settings.json` on Windows and `~/Library/Application Support/Tender/settings.json` on macOS. Window size and position and collapsed groups are kept next to them, in `%APPDATA%\Tender\data\app.ron` and `~/Library/Application Support/Tender/app.ron`.
-
-Start at sign-in adds a `Tender` value under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` on Windows, and `~/Library/LaunchAgents/com.tender.app.plist` on macOS. Turning the switch off removes it.
+`cargo test` needs no container engine. It builds `examples/fake_engine.rs`, a stand-in CLI that answers from `tests/fixtures/<engine>.txt`, and runs the real backend against it. To cover a new command, add its `> <args>` block to the fixture.
 
 ## Contributing
 
-`main` is protected: nobody pushes to it directly. Please [open an issue](../../issues) for bugs and ideas, or fork the repo and send a pull request. The build (tests on Windows and macOS) must pass.
+Bug reports, ideas and pull requests are welcome.
 
-## Releasing (maintainer)
+- **Found a bug or have an idea?** [Open an issue](https://github.com/rdenis96/tender/issues). For bugs, include your OS, the engine and its version (`podman --version`, `docker --version` or `nerdctl --version`), and what you expected to happen.
+- **Want to change code?** Fork the repo and open a pull request against `main`. The CI build (tests on Windows and macOS) must pass. `main` is protected, so all changes go through pull requests.
+- **Want to translate Tender?** The interface is English today and ready for translations: see the instructions at the top of [`src/i18n.rs`](src/i18n.rs).
+- **Found a security issue?** Please report it privately through [GitHub security advisories](https://github.com/rdenis96/tender/security/advisories/new), not in a public issue.
+
+<details>
+<summary>Releasing (maintainers)</summary>
 
 Bump `version` in `Cargo.toml`, merge that through a pull request, then push a tag. CI builds both zips and attaches them to a new GitHub release:
 
@@ -91,6 +164,8 @@ git tag vX.Y.Z
 git push origin vX.Y.Z
 ```
 
+</details>
+
 ## License
 
-MIT
+[MIT](LICENSE). Tender is an independent project and is not affiliated with Podman, Docker, containerd or Rancher.
