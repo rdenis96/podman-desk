@@ -49,8 +49,9 @@ Name: "{autodesktop}\Tender"; Filename: "{app}\tender.exe"; Tasks: desktopicon
 Filename: "{app}\tender.exe"; Description: "{cm:LaunchProgram,Tender}"; Flags: nowait postinstall skipifsilent
 
 [UninstallRun]
-; Stop a running Tender so its exe can be removed.
-Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM tender.exe"; Flags: runhidden; RunOnceId: "StopTender"
+; Stop the installed Tender so its exe can be removed. Only this copy: a portable or dev tender.exe keeps running.
+; shortcut: a ' in the install path breaks the quoting and Tender is left running, so the uninstaller reports the exe in use. Upgrade to a [Code] section if that is ever reported.
+Filename: "powershell.exe"; Parameters: "-NoProfile -NonInteractive -Command ""Get-Process tender -ErrorAction SilentlyContinue | Where-Object Path -eq '{app}\tender.exe' | Stop-Process -Force"""; Flags: runhidden; RunOnceId: "StopTender"
 
 [Registry]
 ; Settings > Start at sign-in writes this value. Remove it with the app so nothing points at a deleted exe.
