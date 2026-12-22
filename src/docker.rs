@@ -2,7 +2,7 @@
 //! Both print one JSON object per line in their own field names. This turns that into the shapes the Podman views
 //! already read, so the screens do not care which CLI is behind them.
 use crate::i18n::tf;
-use crate::podman::{engine, parse_bytes, query as run, s};
+use crate::podman::{engine, parse_bytes, query as run, query_partial, s, size_text, Engine};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 
@@ -71,20 +71,23 @@ fn state_of(status: &str) -> String {
 }
 
 /// "127.0.0.1:5432->5432/tcp, [::]:5432->5432/tcp, 0.0.0.0:18090-18092->80-82/udp, 8080/tcp" -> Podman's
-/// [{host_port, container_port, range, protocol}], IPv4/IPv6 duplicates merged. Unpublished ports are skipped.
+/// [{host_ip, host_port, container_port, range, protocol}], IPv4/IPv6 duplicates merged (the first address stays). Unpublished ports are skipped.
 fn ports_of(t: &str) -> Vec<Value> {
     // "80-82" -> (80, 3); "80" -> (80, 1)
     let span = |x: &str| { let (a, b) = x.split_once('-').unwrap_or((x, x)); let a = a.parse::<u64>().ok()?; Some((a, b.parse::<u64>().ok()?.checked_sub(a)? + 1)) };
-    let mut seen: Vec<(u64, u64, u64, String)> = vec![];
+    let mut out: Vec<Value> = vec![];
     for p in t.split(',') {
         let Some((host, cont)) = p.trim().split_once("->") else { continue };
         let (cont, proto) = cont.split_once('/').unwrap_or((cont, "tcp"));
-        if let (Some((h, _)), Some((c, r))) = (host.rsplit(':').next().and_then(span), span(cont)) {
-            let k = (h, c, r, proto.to_string());
-            if !seen.contains(&k) { seen.push(k); }
+        let (ip, host) = host.rsplit_once(':').unwrap_or(("", host));
+        if let (Some((h, _)), Some((c, r))) = (span(host), span(cont)) {
+            let mut port = json!({ "host_ip": "", "host_port": h, "container_port": c, "range": r, "protocol": proto });
+            if out.iter().any(|o| ["host_port", "container_port", "range", "protocol"].iter().all(|k| o[k] == port[k])) { continue; }
+            port["host_ip"] = ip.trim_matches(['[', ']']).into();
+            out.push(port);
         }
     }
-    seen.into_iter().map(|(h, c, r, p)| json!({ "host_port": h, "container_port": c, "range": r, "protocol": p })).collect()
+    out
 }
 
 /// "a=1,b=2" -> {"a":"1","b":"2"}. A comma inside a value splits it, which only matters for labels nobody groups by.
@@ -98,35 +101,41 @@ fn container(r: &Value) -> Value {
     let started = if state == "running" { secs_up(status).map_or(0, |d| now() - d) } else { 0 };
     let name = s(r, "Names").split(',').next().unwrap_or("").trim_start_matches('/');
     json!({
-        "Id": s(r, "ID"), "Names": [name], "Image": s(r, "Image"), "State": state,
+        "Id": s(r, "ID"), "Names": [name], "Image": s(r, "Image"), "State": state, "Status": status,
         "Created": parse_time(s(r, "CreatedAt")), "StartedAt": started, "ExitCode": exit_code_of(status),
         "Ports": ports_of(s(r, "Ports")), "Labels": labels_of(s(r, "Labels")),
     })
 }
 
-/// Docker lists one row per tag; the views want one row per image with all its names.
+/// Docker lists one row per tag; the views want one row per image with all its names. One pulled by digest has no tag, and its bare
+/// repository would mean `:latest` to `run` and `rmi`: it is called `repo@sha256:...`.
 fn images(rows: &[Value]) -> Vec<Value> {
     let mut out: Vec<Value> = vec![];
     for r in rows {
         let id = s(r, "ID").trim_start_matches("sha256:").to_string();
         let (repo, tag) = (s(r, "Repository"), s(r, "Tag"));
-        let name = if repo.is_empty() || repo == "<none>" { None } else if tag.is_empty() || tag == "<none>" { Some(repo.to_string()) } else { Some(format!("{repo}:{tag}")) };
+        let name = match (repo, tag, s(r, "Digest")) {
+            ("" | "<none>", ..) => None,
+            (_, "" | "<none>", d) => d.starts_with("sha256:").then(|| format!("{repo}@{d}")),
+            _ => Some(format!("{repo}:{tag}")),
+        };
         match out.iter_mut().find(|o| o["Id"] == id.as_str()) {
-            Some(o) => { if let Some(n) = name { o["Names"].as_array_mut().unwrap().push(n.into()); } }
+            // --digests repeats a tag for each digest it has.
+            Some(o) => { if let Some(n) = name && let Some(names) = o["Names"].as_array_mut() && !names.iter().any(|x| *x == n) { names.push(n.into()); } }
             None => out.push(json!({ "Id": id, "Names": name.into_iter().collect::<Vec<_>>(), "Size": parse_bytes(s(r, "Size")), "Created": parse_time(s(r, "CreatedAt")) })),
         }
     }
     out
 }
 
-/// `network ls` has no subnet column; one `network inspect` for all of them fills it in.
+/// `network ls` has no subnet column; one `network inspect` for all of them fills it in. It fails when one is gone by then, but still prints the rest.
 fn networks(rows: &[Value]) -> Vec<Value> {
     let names: Vec<&str> = rows.iter().map(|r| s(r, "Name")).collect();
     let mut subnet: HashMap<String, String> = HashMap::new();
     if !names.is_empty() {
         let mut a = vec!["network", "inspect"];
         a.extend(&names);
-        if let Ok(t) = run(&a) && let Ok(Value::Array(v)) = serde_json::from_str::<Value>(&t) {
+        if let Ok(t) = query_partial(&a) && let Ok(Value::Array(v)) = serde_json::from_str::<Value>(&t) {
             for n in v {
                 if let Some(sn) = n.pointer("/IPAM/Config/0/Subnet").and_then(Value::as_str) { subnet.insert(s(&n, "Name").to_string(), sn.to_string()); }
             }
@@ -134,7 +143,7 @@ fn networks(rows: &[Value]) -> Vec<Value> {
     }
     rows.iter().map(|r| {
         let name = s(r, "Name");
-        let mut o = json!({ "name": name, "driver": s(r, "Driver") });
+        let mut o = json!({ "id": s(r, "ID"), "name": name, "driver": s(r, "Driver") });
         if let Some(sn) = subnet.get(name) { o["subnets"] = json!([{ "subnet": sn }]); }
         o
     }).collect()
@@ -152,6 +161,8 @@ fn stats(rows: &[Value]) -> Value {
 /// Docker reports totals only: no free memory or CPU load, so the System page shows plain numbers instead of meters.
 fn info() -> Result<Value, String> {
     let i: Value = serde_json::from_str(&run(&["info", "--format", "{{json .}}"])?).map_err(|e| tf!("bad JSON from {cli}: {error}", cli = engine().cli(), error = e))?;
+    // An engine that cannot be reached can still be exit 0, with zeros for every number.
+    if let Some(e) = i.pointer("/ServerErrors/0").and_then(Value::as_str) { return Err(e.into()); }
     Ok(json!({
         "host": {
             "cpus": i["NCPU"], "memTotal": i["MemTotal"], "ociRuntime": { "name": i["DefaultRuntime"] }, "cgroupVersion": i["CgroupVersion"],
@@ -161,25 +172,31 @@ fn info() -> Result<Value, String> {
     }))
 }
 
-/// nerdctl has no `system df`; an empty table is better than an error on the whole page.
-fn df() -> Value {
+/// nerdctl before 2.4 has no `system df`: an empty table there, not an error.
+fn df() -> Result<Value, String> {
     let num = |t: &str| t.trim().parse::<u64>().unwrap_or(0);
-    Value::Array(list(&["system", "df"]).unwrap_or_default().iter().map(|r| json!({
+    let rows = list(&["system", "df"]).or_else(|e| if engine() == Engine::Nerdctl { Ok(vec![]) } else { Err(e) })?;
+    Ok(Value::Array(rows.iter().map(|r| json!({
         "Type": s(r, "Type"), "Active": num(s(r, "Active")), "Total": num(s(r, "TotalCount")),
-        "RawSize": parse_bytes(s(r, "Size")), "Reclaimable": s(r, "Reclaimable"),
-    })).collect())
+        "RawSize": parse_bytes(s(r, "Size")), "Reclaimable": size_text(s(r, "Reclaimable")),
+    })).collect()))
 }
 
 /// Same calls the Podman backend makes, answered from Docker or nerdctl in Podman's shapes.
 pub fn query(args: &[&str]) -> Result<Value, String> {
     Ok(match args {
         ["ps", ..] => Value::Array(list(&["ps", "-a", "--no-trunc"])?.iter().map(container).collect()),
-        ["images", ..] => Value::Array(images(&list(&["images", "--no-trunc"])?)),
+        ["images", ..] => {
+            let mut rows = list(&["images", "--digests", "--no-trunc"])?;
+            // Docker 29 leaves untagged images out unless asked for them (-a would add every build layer).
+            if engine() == Engine::Docker { rows.extend(list(&["images", "--no-trunc", "--filter", "dangling=true"]).unwrap_or_default()); }
+            Value::Array(images(&rows))
+        }
         ["volume", "ls", ..] => Value::Array(list(&["volume", "ls"])?),
         ["network", "ls", ..] => Value::Array(networks(&list(&["network", "ls"])?)),
         ["pod", ..] | ["machine", ..] => Value::Array(vec![]),
         ["info", ..] => info()?,
-        ["system", "df", ..] => df(),
+        ["system", "df", ..] => df()?,
         ["stats", ..] => stats(&list(&["stats", "--no-stream"])?),
         _ => {
             let t = run(args)?;
@@ -231,11 +248,20 @@ mod tests {
     }
 
     #[test]
+    fn health_comes_out_of_the_status() {
+        let h = |status: &str| crate::podman::health(&container(&json!({ "Names": "x", "Status": status })));
+        assert_eq!([h("Up 7 seconds (healthy)"), h("Up About an hour (unhealthy)"), h("Up 6 seconds (health: starting)"), h("Up 5 minutes (starting)")], [Some("healthy"), Some("unhealthy"), Some("starting"), Some("starting")]);
+        for x in ["Up 5 seconds", "Up", "Up 5 seconds (Paused)", "Restarting (3) 1 second ago", "Exited (0) 3 hours ago", "Created", ""] { assert_eq!(h(x), None, "{x}"); }
+    }
+
+    #[test]
     fn port_ranges_and_protocols() {
         let p = |t: &str| crate::podman::ports(&json!({ "Ports": ports_of(t) }));
         assert_eq!(p("0.0.0.0:18090-18092->80-82/tcp, [::]:18090-18092->80-82/tcp"), "18090-18092:80-82");
         assert_eq!(p("0.0.0.0:53->53/tcp, 0.0.0.0:53->53/udp"), "53:53, 53:53/udp");
         assert_eq!(p("127.0.0.1:5432->5432/tcp, 8080/tcp"), "5432:5432");
+        let ips = |t: &str| ports_of(t).iter().map(|p| s(p, "host_ip").to_string()).collect::<Vec<_>>();
+        assert_eq!(ips("127.0.0.1:5432->5432/tcp, 0.0.0.0:80->80/tcp, [::]:80->80/tcp, :::81->81/tcp, [fd00::5]:82->82/tcp, 192.168.1.5:83->83/udp"), ["127.0.0.1", "0.0.0.0", "::", "fd00::5", "192.168.1.5"]);
         // Podman's own shape: range is the count of ports
         assert_eq!(crate::podman::ports(&json!({ "Ports": [{ "host_ip": "", "host_port": 9000, "container_port": 80, "range": 3, "protocol": "udp" }] })), "9000-9002:80-82/udp");
     }
@@ -253,6 +279,14 @@ mod tests {
         assert_eq!(i[0]["Names"], json!(["postgres:17", "postgres:latest"]));
         assert_eq!(i[0]["Size"], 479_000_000u64);
         assert_eq!(i[1]["Names"], json!([]));
+    }
+
+    #[test]
+    fn an_image_without_a_tag_is_named_by_its_digest() {
+        let row = |id: &str, tag: &str, digest: &str| json!({ "ID": id, "Repository": "postgres", "Tag": tag, "Digest": digest });
+        // --digests: a tag is repeated for each digest, a digest without a tag has its own row.
+        let i = images(&[row("a", "17", "sha256:1"), row("a", "17", "sha256:2"), row("b", "<none>", "sha256:3"), row("c", "<none>", "<none>"), row("d", "<none>", "")]);
+        assert_eq!(i.iter().map(|i| i["Names"].clone()).collect::<Vec<_>>(), [json!(["postgres:17"]), json!(["postgres@sha256:3"]), json!([]), json!([])], "never a bare \"postgres\": that is :latest");
     }
 
     #[test]

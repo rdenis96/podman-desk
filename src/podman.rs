@@ -8,8 +8,11 @@ static BIN: std::sync::RwLock<String> = std::sync::RwLock::new(String::new());
 
 /// Custom podman executable from Settings; empty means `podman` from PATH.
 pub fn set_binary(path: &str) {
-    *BIN.write().unwrap() = path.to_string();
+    *BIN.write().unwrap() = tidy(path).to_string();
 }
+
+/// A typed path without the spaces and quotes that come along when one is copied.
+fn tidy(path: &str) -> &str { path.trim().trim_matches('"').trim() }
 
 /// The container CLIs Tender can drive. Docker and nerdctl (which also covers Finch, Rancher Desktop and Lima)
 /// share one output format, so they share one backend; Podman has its own JSON.
@@ -63,7 +66,7 @@ fn default_bin(e: Engine) -> String {
     e.cli().into()
 }
 
-fn bin() -> String {
+pub fn bin() -> String {
     let b = BIN.read().unwrap();
     if b.is_empty() { default_bin(engine()) } else { b.clone() }
 }
@@ -107,7 +110,7 @@ fn wsl_root(w: &[&str]) -> Vec<String> {
 fn base(bin: String) -> Command {
     let mut c = match wsl_words(&bin) {
         // -e runs the CLI itself: without it wsl.exe joins the arguments into one bash line, and `&&` or quotes in them break.
-        Some(w) => { let mut c = Command::new("wsl.exe"); c.args(wsl_opts(&w)).arg("-e").arg(w[w.len() - 1]); c }
+        Some(w) => { let mut c = Command::new("wsl.exe"); c.args(wsl_opts(&w)).arg("-e").arg(w[w.len() - 1]).env("WSL_UTF8", "1"); c } // its own errors are UTF-16 otherwise
         None => Command::new(&bin),
     };
     #[cfg(windows)]
@@ -137,10 +140,10 @@ pub fn set_connection(for_engine: &str, name: &str) {
     *CONN.write().unwrap() = (for_engine.to_string(), name.to_string());
 }
 
-/// The stored connection, if it belongs to the engine in use.
-fn conn_name() -> String {
-    let (e, n) = CONN.read().unwrap().clone();
-    if e == engine().cli() { n } else { String::new() }
+/// The stored connection, if it was picked for `e`.
+fn conn_name(e: Engine) -> String {
+    let (of, n) = CONN.read().unwrap().clone();
+    if of == e.cli() { n } else { String::new() }
 }
 
 /// What goes right after the binary to aim a command at connection `name`. Nerdctl has none, so it ignores the setting.
@@ -154,14 +157,14 @@ pub fn conn_args(e: Engine, name: &str) -> Vec<String> {
 
 /// The connection in use right now ("" for the default, and always for nerdctl).
 pub fn connection() -> String {
-    let n = conn_name();
+    let n = conn_name(engine());
     if conn_args(engine(), &n).is_empty() { String::new() } else { n }
 }
 
 /// The one place an engine command is built (lists, actions, logs, the shell launcher): the connection flag goes in here.
 fn engine_cmd(bin: String) -> Command {
     let mut c = base(bin);
-    c.args(conn_args(engine(), &conn_name()));
+    c.args(conn_args(engine(), &conn_name(engine())));
     c
 }
 
@@ -188,17 +191,18 @@ fn wsl_text(b: &[u8]) -> String {
 
 /// Stops the WSL distro behind the CLI. Engine services stop first, so containers shut down cleanly
 /// and keep their restart policy for the next start; then the distro, which also ends Tender's keep-alive.
-pub fn stop_wsl() -> Result<String, String> {
+/// `cli` is `bin` from when the user asked: the setting may name another distro by now.
+#[cfg_attr(not(windows), allow(unused_variables))]
+pub fn stop_wsl(cli: &str) -> Result<String, String> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        let b = bin();
-        let w = wsl_words(&b).ok_or(t("The engine does not run in WSL"))?;
+        let w = wsl_words(cli).ok_or(t("The engine does not run in WSL"))?;
         let d = wsl_distro(&w).ok_or(t("Could not tell which WSL distro the engine runs in"))?;
+        *STARTED.lock().unwrap() = None; // first, or a list read meanwhile brings the keep-alive back; the next start does
         let services = "systemctl stop docker.socket docker containerd podman.socket podman 2>/dev/null; true";
         let _ = Command::new("wsl.exe").args(["-d", &d, "-u", "root", "-e", "sh", "-c", services]).creation_flags(0x0800_0000).output();
         let o = Command::new("wsl.exe").args(["--terminate", &d]).creation_flags(0x0800_0000).output().map_err(|e| tf!("Cannot run wsl.exe: {error}", error = e))?;
-        STARTED.lock().unwrap().clear(); // the next start brings the keep-alive back
         let text = wsl_text(&o.stdout);
         if o.status.success() { Ok(d) } else { Err(tf!("Could not stop WSL distro {d}: {text}", d = d, text = text)) }
     }
@@ -208,26 +212,44 @@ pub fn stop_wsl() -> Result<String, String> {
 
 /// A CLI inside WSL: WSL stops an idle distro, and its containers with it, so Tender starts a hidden keep-alive in it.
 /// Detached on purpose: closing Tender leaves the containers running. flock keeps it to one per distro across launches.
-static STARTED: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+/// Holds the CLI it was started for, its process and when that began.
+#[cfg(windows)]
+static STARTED: std::sync::Mutex<Option<(String, std::process::Child, std::time::Instant)>> = std::sync::Mutex::new(None);
 
-pub fn keep_wsl_alive() {
+pub fn keep_wsl_alive() { keep_alive(true) }
+
+/// `start`: begin one for this CLI. Without it, only one that ended is brought back: `wsl --shutdown` outside Tender takes it along.
+fn keep_alive(start: bool) {
+    #[cfg(not(windows))]
+    let _ = start;
     #[cfg(windows)]
     if let Some(w) = wsl_words(&bin()) {
-        let mut done = STARTED.lock().unwrap();
-        if *done == bin() { return; }
-        *done = bin();
+        let mut started = STARTED.lock().unwrap();
+        match started.as_mut().filter(|s| s.0 == bin()) {
+            // Also ends when another Tender's keep-alive holds the lock, so it is tried again once a minute, not on every list.
+            Some((_, p, at)) => if at.elapsed().as_secs() < 60 || matches!(p.try_wait(), Ok(None)) { return; },
+            None => if !start { return; },
+        }
         use std::os::windows::process::CommandExt;
         let distro = wsl_opts(&w);
         // Not `a && b || c`: a busy lock must end this one, not fall through to a second sleep.
         let keep = "if command -v flock >/dev/null; then exec flock -n /tmp/tender-keepalive.lock sleep infinity; else exec sleep infinity; fi";
-        let _ = Command::new("wsl.exe").args(&distro).args(["-e", "sh", "-c", keep]).creation_flags(0x0800_0000)
+        let p = Command::new("wsl.exe").args(&distro).args(["-e", "sh", "-c", keep]).creation_flags(0x0800_0000)
             .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn();
+        *started = p.ok().map(|p| (bin(), p, std::time::Instant::now()));
     }
 }
 
-fn works(e: Engine, args: &[&str]) -> bool {
-    base(default_bin(e)).args(args).output().map(|o| o.status.success()).unwrap_or(false)
+/// Seconds a CLI gets to answer a probe. One in WSL gets more: a cold distro boots first.
+fn patience(bin: &str) -> u64 { if wsl_words(bin).is_some() { 30 } else { 10 } }
+
+fn works(bin: String, args: &[String]) -> bool {
+    let secs = patience(&bin);
+    output_within(base(bin).args(args), secs).is_ok_and(|o| o.is_some_and(|o| o.status.success()))
 }
+
+/// The probe for "reaches its engine", aimed at the connection the user picked for `e`.
+fn ps_probe(e: Engine) -> Vec<String> { let mut a = conn_args(e, &conn_name(e)); a.push("ps".into()); a }
 
 /// `docker.exe`, `/usr/local/bin/nerdctl`, `finch` (nerdctl-based) -> the engine they speak.
 fn engine_of_path(p: &str) -> Option<Engine> {
@@ -241,14 +263,14 @@ fn engine_of_path(p: &str) -> Option<Engine> {
 /// detection that the user overtook (by picking an engine) can be dropped.
 pub fn detect_engine() -> (Engine, Option<String>) {
     if let Some(e) = engine_of_path(&BIN.read().unwrap()) { return (e, None); }
-    let installed: Vec<Engine> = Engine::ALL.into_iter().filter(|e| works(*e, &["--version"])).collect();
-    if let Some(e) = installed.iter().copied().find(|e| works(*e, &["ps"])) { return (e, None); }
+    let installed: Vec<Engine> = Engine::ALL.into_iter().filter(|e| works(default_bin(*e), &["--version".into()])).collect();
+    if let Some(e) = installed.iter().copied().find(|e| works(default_bin(*e), &ps_probe(*e))) { return (e, None); }
     // Nothing on Windows reaches an engine: a CLI inside the default WSL distro may (Docker Engine or nerdctl installed in Ubuntu).
     #[cfg(windows)]
     if BIN.read().unwrap().is_empty() {
         for e in Engine::ALL {
             let line = format!("wsl {}", e.cli());
-            if base(line.clone()).args(["ps"]).output().is_ok_and(|o| o.status.success()) { return (e, Some(line)); }
+            if works(line.clone(), &ps_probe(e)) { return (e, Some(line)); }
         }
     }
     (installed.first().copied().unwrap_or(Engine::Podman), None)
@@ -273,27 +295,76 @@ fn text_of(out: std::process::Output) -> Result<String, String> {
         Ok(text)
     } else {
         let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        Err(if err.is_empty() { text } else { err })
+        Err(reason_first(if err.is_empty() { &text } else { &err }))
     }
 }
 
-pub fn run(args: &[&str]) -> Result<String, String> {
-    let out = cmd().args(args).output().map_err(not_found)?;
+/// Moves the line that says why a command failed to the top, for the banner and the footer: they show only that one. The rest follows.
+/// `docker run` opens with "Unable to find image 'x' locally", others with warnings. wsl.exe's own reason is its first line, before two about "error".
+fn reason_first(err: &str) -> String {
+    let is_reason = |l: &str| {
+        let l = l.to_lowercase();
+        (l.contains("error") || l.contains("level=fatal")) && !["unable to find image", "warning", "error code: wsl", "if this error"].iter().any(|w| l.starts_with(w)) && !l.contains("level=warning")
+    };
+    let mut lines: Vec<&str> = err.lines().collect();
+    match lines.iter().rposition(|l| is_reason(l)) {
+        Some(i) if !is_reason(lines[0]) => { let l = lines.remove(i).trim(); lines.insert(0, l); lines.join("\n") }
+        _ => err.into(),
+    }
+}
+
+/// The engine command for `args`, aimed at the binary and connection in use now: a switch right after cannot redirect it.
+pub fn command(args: &[String]) -> Command { let mut c = cmd(); c.args(args); c }
+
+pub fn run(args: &[&str]) -> Result<String, String> { run_cmd(command(&args.iter().map(|a| a.to_string()).collect::<Vec<_>>()), args.first().copied()) }
+
+/// Runs a `command`; `verb` is its first argument.
+pub fn run_cmd(mut c: Command, verb: Option<&str>) -> Result<String, String> {
+    let mut out = c.output().map_err(not_found)?;
+    // `volume prune` needs -a to take named volumes too (Docker 23, nerdctl 2, Podman 6). Older ones refuse the flag and take them anyway.
+    if verb == Some("volume") && !out.status.success() && c.get_args().any(|a| a == "-a") {
+        let err = String::from_utf8_lossy(&out.stderr).to_lowercase();
+        if err.contains("unknown") && err.contains("flag") || err.contains("requires api version") {
+            out = base(c.get_program().to_string_lossy().into()).args(c.get_args().filter(|a| *a != "-a")).output().map_err(not_found)?;
+        }
+    }
     // nerdctl and Podman exit 0 when `rm -f` removed nothing (nerdctl puts its error on stderr only); every engine prints what it did remove.
-    if args.first() == Some(&"rm") && out.status.success() && String::from_utf8_lossy(&out.stdout).trim().is_empty() {
+    if verb == Some("rm") && out.status.success() && String::from_utf8_lossy(&out.stdout).trim().is_empty() {
         let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
         return Err(if err.is_empty() { t("Nothing was removed: the container is already gone").into() } else { err });
     }
     text_of(out)
 }
 
+/// What `path --version` prints (empty: the CLI found automatically), for Settings > Test. Changes nothing.
+pub fn test_cli(path: &str) -> Result<String, String> {
+    let in_wsl = format!("wsl {}", engine().cli()); // what `detect_engine` falls back to
+    let bin = match tidy(path) {
+        "" if *BIN.read().unwrap() == in_wsl => in_wsl,
+        "" => default_bin(engine()),
+        p => p.to_string(),
+    };
+    let secs = patience(&bin);
+    match output_within(base(bin.clone()).arg("--version"), secs) {
+        Ok(Some(out)) => text_of(out),
+        Ok(None) => Err(tf!("{cli} did not answer within {secs} s", cli = bin, secs = secs)),
+        Err(e) => Err(tf!("Cannot run {path}: {error}", path = bin, error = e)),
+    }
+}
+
 /// `output()` that gives up after `secs`: the child is killed and None returned. The pipes are drained on threads so a full one cannot stall it.
+/// Those are never joined: a process the CLI left behind can hold a pipe open, and then its thread ends with that process.
 fn output_within(c: &mut Command, secs: u64) -> std::io::Result<Option<std::process::Output>> {
     use std::io::Read;
     use std::process::Stdio;
     let mut p = c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
-    fn drain(r: Option<impl Read + Send + 'static>) -> std::thread::JoinHandle<Vec<u8>> {
-        std::thread::spawn(move || { let mut b = vec![]; if let Some(mut r) = r { let _ = r.read_to_end(&mut b); } b })
+    fn drain(r: Option<impl Read + Send + 'static>) -> (std::thread::JoinHandle<()>, std::sync::Arc<std::sync::Mutex<Vec<u8>>>) {
+        let all = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
+        let to = all.clone();
+        (std::thread::spawn(move || {
+            let mut b = [0u8; 8192];
+            if let Some(mut r) = r { while let Ok(n @ 1..) = r.read(&mut b) { to.lock().unwrap().extend_from_slice(&b[..n]); } }
+        }), all)
     }
     let (o, e) = (drain(p.stdout.take()), drain(p.stderr.take()));
     let end = std::time::Instant::now() + std::time::Duration::from_secs(secs);
@@ -302,32 +373,79 @@ fn output_within(c: &mut Command, secs: u64) -> std::io::Result<Option<std::proc
         if std::time::Instant::now() >= end { let _ = p.kill(); let _ = p.wait(); return Ok(None); }
         std::thread::sleep(std::time::Duration::from_millis(25));
     };
-    Ok(Some(std::process::Output { status, stdout: o.join().unwrap_or_default(), stderr: e.join().unwrap_or_default() }))
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(1);
+    while !(o.0.is_finished() && e.0.is_finished()) && std::time::Instant::now() < end { std::thread::sleep(std::time::Duration::from_millis(2)); }
+    let all = |b: &std::sync::Mutex<Vec<u8>>| std::mem::take(&mut *b.lock().unwrap());
+    Ok(Some(std::process::Output { status, stdout: all(&o.1), stderr: all(&e.1) }))
+}
+
+/// `output_within` for the engine's CLI, with a missing CLI and a timeout as text.
+fn within(c: &mut Command, secs: u64) -> Result<std::process::Output, String> {
+    output_within(c, secs).map_err(not_found)?.ok_or_else(|| tf!("{cli} did not answer within {secs} s", cli = engine().cli(), secs = secs))
 }
 
 /// `run` for read-only queries (lists, stats, version): a stuck engine becomes an error instead of a refresh that never ends.
 /// Not for user actions: pull or machine init can legitimately take minutes.
-pub fn run_within(args: &[&str], secs: u64) -> Result<String, String> {
-    match output_within(cmd().args(args), secs).map_err(not_found)? {
-        Some(out) => text_of(out),
-        None => Err(tf!("{cli} did not answer within {secs} s", cli = engine().cli(), secs = secs)),
-    }
-}
+pub fn run_within(args: &[&str], secs: u64) -> Result<String, String> { within(cmd().args(args), secs).and_then(text_of) }
 
 /// How long a list or stats query may take.
-pub fn query(args: &[&str]) -> Result<String, String> { run_within(args, 30) }
+const QUERY_SECS: u64 = 30;
+pub fn query(args: &[&str]) -> Result<String, String> { run_within(args, QUERY_SECS) }
+
+/// `query` for a command that prints what it found even when it fails over the rest (`network inspect A GONE`).
+pub fn query_partial(args: &[&str]) -> Result<String, String> { within(cmd().args(args), QUERY_SECS).map(|o| String::from_utf8_lossy(&o.stdout).into_owned()) }
 
 /// A Docker context or a Podman connection, as Settings lists them. `default` is the one the engine uses when nothing is passed.
-pub struct Conn { pub name: String, pub default: bool }
+/// `host` is the machine it leads to, empty for this one.
+pub struct Conn { pub name: String, pub default: bool, pub host: String }
 
-/// Docker prints one JSON object per line (`Current`), Podman an array (`Default`).
+/// This machine: `localhost`, loopback, or a port bound to every address.
+fn is_local(host: &str) -> bool { host.is_empty() || host.eq_ignore_ascii_case("localhost") || host.parse::<std::net::IpAddr>().is_ok_and(|i| i.is_loopback() || i.is_unspecified()) }
+
+/// "ssh://me@10.0.0.5:22/run/podman.sock", "tcp://[fd00::5]:2375" -> the host. A socket, a pipe or a loopback address -> "".
+fn remote_host(uri: &str) -> String {
+    let Some(("ssh" | "tcp" | "http" | "https", rest)) = uri.split_once("://") else { return String::new() };
+    let host = rest.split('/').next().unwrap_or("").rsplit('@').next().unwrap_or("");
+    let host = match host.strip_prefix('[') { Some(v6) => v6.split(']').next(), None => host.split(':').next() }.unwrap_or("");
+    if is_local(host) { String::new() } else { host.to_string() }
+}
+
+/// Names the engine, CLI and connection in use, for what is learned once about each.
+fn target() -> String { format!("{} {} {}", engine().cli(), bin(), connection()) }
+
+/// The number of cores the engine has, and the `target` that said so.
+static CORES: std::sync::RwLock<(String, u64)> = std::sync::RwLock::new((String::new(), 0));
+
+/// The engine's cores, 0 when it does not say. Asks it the first time, so never on the UI thread.
+/// shortcut: read once per target, ask again on a reconnect if engines that change size while Tender runs become common.
+pub fn cores() -> u64 {
+    let key = target();
+    if let (k, n) = &*CORES.read().unwrap() && *k == key { return *n; }
+    let n = json(&["info", "--format", "json"]).ok().and_then(|i| i["host"]["cpus"].as_u64()).unwrap_or(0);
+    *CORES.write().unwrap() = (key, n);
+    n
+}
+
+/// The machine behind the active connection, for port links ("" for this one), and the `target` it was looked up for.
+static REMOTE: std::sync::RwLock<(String, String)> = std::sync::RwLock::new((String::new(), String::new()));
+
+/// Fills REMOTE once per connection. Called with the container list, so never on the UI thread.
+fn learn_remote() {
+    let name = connection();
+    let key = target();
+    if REMOTE.read().unwrap().0 == key { return; }
+    let host = connections().unwrap_or_default().into_iter().find(|c| if name.is_empty() { c.default } else { c.name == name }).map(|c| c.host);
+    *REMOTE.write().unwrap() = (key, host.unwrap_or_default());
+}
+
+/// Docker prints one JSON object per line (`Current`, `DockerEndpoint`), Podman an array (`Default`, `URI`).
 pub fn parse_connections(text: &str) -> Vec<Conn> {
     let rows: Vec<Value> = match serde_json::from_str::<Value>(text.trim()) {
         Ok(Value::Array(a)) => a,
         _ => text.lines().filter_map(|l| serde_json::from_str(l.trim()).ok()).collect(),
     };
     rows.iter().filter(|r| !s(r, "Name").is_empty())
-        .map(|r| Conn { name: s(r, "Name").to_string(), default: r["Current"].as_bool().or(r["Default"].as_bool()).unwrap_or(false) }).collect()
+        .map(|r| Conn { name: s(r, "Name").to_string(), default: r["Current"].as_bool().or(r["Default"].as_bool()).unwrap_or(false), host: remote_host(match s(r, "DockerEndpoint") { "" => s(r, "URI"), e => e }) }).collect()
 }
 
 /// Lists the engine's contexts / connections. Run without the connection flag: it is the list the flag is chosen from.
@@ -337,10 +455,7 @@ pub fn connections() -> Result<Vec<Conn>, String> {
         Engine::Podman => &["system", "connection", "ls", "--format", "json"],
         Engine::Nerdctl => return Ok(vec![]),
     };
-    match output_within(base(bin()).args(args), 10).map_err(not_found)? {
-        Some(out) => text_of(out).map(|t| parse_connections(&t)),
-        None => Err(tf!("{cli} did not answer within {secs} s", cli = engine().cli(), secs = 10)),
-    }
+    within(base(bin()).args(args), 10).and_then(text_of).map(|t| parse_connections(&t))
 }
 
 /// Volume name -> (size in bytes, containers using it).
@@ -400,47 +515,156 @@ pub fn volumes_with_usage(mut rows: Value, previous: Option<&Value>) -> Value {
 
 /// Podman's own `--format json` for Podman; Docker and nerdctl are asked in their format and translated to the same shapes.
 pub fn json(args: &[&str]) -> Result<Value, String> {
+    keep_alive(false);
+    if args.first() == Some(&"ps") { learn_remote(); }
     if engine() != Engine::Podman { return crate::docker::query(args); }
-    let s = query(args)?;
-    if s.is_empty() {
+    let text = query(args)?;
+    if text.is_empty() {
         return Ok(Value::Array(vec![]));
     }
-    serde_json::from_str(&s).map_err(|e| tf!("bad JSON from {cli}: {error}", cli = engine().cli(), error = e))
+    let mut v: Value = serde_json::from_str(&text).map_err(|e| tf!("bad JSON from {cli}: {error}", cli = engine().cli(), error = e))?;
+    match (args, v.as_array_mut()) {
+        // A pod's infra container is part of the pod: Podman refuses to remove it on its own. The others carry its id, for `with_infra`.
+        (["ps", ..], Some(rows)) => {
+            let infra: Vec<(String, String)> = rows.iter().filter(|c| c["IsInfra"] == true && can_stop(s(c, "State"))).map(|c| (s(c, "Pod").into(), s(c, "Id").into())).collect();
+            rows.retain(|c| c["IsInfra"] != true);
+            for c in rows { if let Some((_, id)) = infra.iter().find(|i| i.0 == s(c, "Pod")) { c["InfraId"] = id.clone().into(); } }
+        }
+        (["system", "df", ..], Some(rows)) => for r in rows { r["Reclaimable"] = size_text(s(r, "Reclaimable")).into(); },
+        _ => {}
+    }
+    Ok(v)
+}
+
+/// "2026-12-19T18:40:07.081Z hello" -> the timestamp `logs -t` puts first, and the line itself.
+fn stamped(l: &str) -> Option<(&str, &str)> {
+    let (stamp, line) = l.split_once(' ').unwrap_or((l, ""));
+    let b = stamp.as_bytes();
+    let shape = |(i, c): (usize, &u8)| match i { 4 | 7 => *c == b'-', 10 => *c == b'T', 13 | 16 => *c == b':', _ => c.is_ascii_digit() };
+    let zone = b.last() == Some(&b'Z') || b.len() > 25 && b[b.len() - 3] == b':';
+    (b.len() > 19 && zone && b[..19].iter().enumerate().all(shape)).then_some((stamp, line))
 }
 
 /// Interleaves the two streams by their `-t` timestamps (same offset on every line, so text order works).
+/// A line without one (a warning of nerdctl's own) stays behind the line it followed.
 pub fn merge_logs(out: &str, err: &str) -> String {
     // nerdctl drops trailing zeros (".97Z" for ".970Z"), so the fraction is padded to 9 digits before comparing as text.
-    let ts = |l: &&str| {
-        let stamp = l.split(' ').next().unwrap_or("");
-        let Some((secs, after)) = stamp.split_at_checked(19) else { return stamp.to_string() };
+    let key = |stamp: &str| {
+        let (secs, after) = stamp.split_at(19);
         let (frac, tail) = match after.strip_prefix('.') {
             Some(f) => f.split_at(f.find(|c: char| !c.is_ascii_digit()).unwrap_or(f.len())),
             None => ("", after),
         };
         format!("{secs}.{frac:0<9}{tail}")
     };
-    let mut lines: Vec<&str> = out.lines().chain(err.lines()).collect();
-    lines.sort_by_cached_key(ts); // stable: equal stamps keep stdout before stderr; one key per line
-    lines.join("\n")
+    let mut lines: Vec<(String, &str)> = vec![];
+    for text in [out, err] {
+        let mut last = String::new();
+        for l in text.lines() {
+            if let Some((stamp, _)) = stamped(l) { last = key(stamp); }
+            lines.push((last.clone(), l));
+        }
+    }
+    lines.sort_by(|a, b| a.0.cmp(&b.0)); // stable: equal stamps keep stdout before stderr
+    lines.into_iter().map(|l| l.1).collect::<Vec<_>>().join("\n")
 }
 
-/// How many trailing lines of a container's log are fetched.
-pub const LOG_TAIL: usize = 500;
+/// A line of program output without terminal control: colours, titles, links and cursor moves go, and of a progress bar
+/// redrawn with carriage returns only the last state stays.
+fn clean(line: &str) -> std::borrow::Cow<'_, str> {
+    if !line.contains(|c: char| c.is_control() && c != '\t') { return line.into(); }
+    let mut out = String::with_capacity(line.len());
+    let mut it = line.chars().peekable();
+    while let Some(c) = it.next() {
+        if c != '\x1b' {
+            if !c.is_control() || c == '\t' || c == '\r' { out.push(c); }
+            continue;
+        }
+        match it.next_if(|c| !c.is_control()) {
+            // CSI: parameters, then one final character.
+            Some('[') => { while it.next_if(|c| (' '..='?').contains(c)).is_some() {} it.next_if(|c| ('@'..='~').contains(c)); }
+            // OSC and the other strings run to BEL or ESC \; the ESC is left for the loop, which drops it with its \.
+            Some(']' | 'P' | 'X' | '^' | '_') => while it.next_if(|c| !matches!(c, '\x07' | '\x1b')).is_some() {},
+            // Such as the character set in ESC ( B.
+            Some(' '..='/') => { while it.next_if(|c| (' '..='/').contains(c)).is_some() {} it.next_if(|c| !c.is_control()); }
+            _ => {}
+        }
+    }
+    out.rsplit('\r').find(|s| !s.trim().is_empty()).unwrap_or("").to_string().into()
+}
 
-/// Container logs, the last `LOG_TAIL` lines, stdout and stderr in the order they were written.
-pub fn logs(id: &str) -> Result<String, String> {
-    let out = cmd().args(["logs", "--tail", &LOG_TAIL.to_string(), "-t", id]).output().map_err(|e| e.to_string())?;
+/// How many trailing lines of a container's log are fetched: at first, and after "Load more".
+pub const LOG_TAILS: [usize; 2] = [500, 5000];
+
+/// Container logs, the last `tail` lines, stdout and stderr in the order they were written. Every line starts with its timestamp.
+pub fn logs(id: &str, tail: usize) -> Result<String, String> {
+    let out = within(cmd().args(["logs", "--tail", &tail.to_string(), "-t", id]), QUERY_SECS)?;
     let t = merge_logs(&String::from_utf8_lossy(&out.stdout), &String::from_utf8_lossy(&out.stderr));
     if out.status.success() { Ok(t) } else { Err(t) }
+}
+
+/// The text of `logs` as the log window shows it: each line cleaned, with a short timestamp ("2026-12-22 11:33:53", as the engine gave it) or none.
+pub fn log_view(text: &str, stamps: bool) -> String {
+    let mut out = String::with_capacity(text.len());
+    for (i, l) in text.lines().enumerate() {
+        if i > 0 { out.push('\n'); }
+        let (stamp, line) = stamped(l).unwrap_or(("", l));
+        if stamps && !stamp.is_empty() { for part in [&stamp[..10], " ", &stamp[11..19], " "] { out.push_str(part); } }
+        out.push_str(&clean(line));
+    }
+    out
+}
+
+/// Pulls an image; `on_line` gets its progress. Setting `stop` cancels it, which is reported as an error.
+/// Killing the CLI is enough: the engine drops a pull nobody waits for, and a CLI in WSL ends with its wsl.exe.
+pub fn pull(image: &str, stop: &std::sync::atomic::AtomicBool, on_line: impl FnMut(String)) -> Result<String, String> {
+    if image.starts_with('-') { return Err(t("An image name cannot start with -").into()); } // the CLI would take it as an option
+    let (code, out, err) = stream(command(&["pull".into(), image.into()]), stop, on_line).map_err(not_found)?;
+    match code {
+        Some(0) => Ok(out),
+        _ if stop.load(std::sync::atomic::Ordering::Relaxed) => Err(t("Cancelled").into()),
+        _ => Err(reason_first(if err.is_empty() { &out } else { &err }.trim())),
+    }
+}
+
+/// "1.5 GB" out of the "Total reclaimed space: 1.624GB" that ends a prune ("Total:" for the build cache). None when nothing was freed or it does not say.
+pub fn reclaimed(out: &str) -> Option<String> {
+    let size = out.lines().rev().find_map(|l| l.strip_prefix("Total reclaimed space:").or(l.strip_prefix("Total:")))?;
+    Some(parse_bytes(size)).filter(|b| *b > 0).map(human_size)
+}
+
+/// What each container state allows. Every engine refuses `start` on a paused container; on a restarting one it does nothing.
+pub fn can_stop(state: &str) -> bool { matches!(state, "running" | "restarting" | "stopping") }
+pub fn can_resume(state: &str) -> bool { state == "paused" }
+
+/// The ids a `stop` is about to get, plus the infra container of every pod they leave with nothing up. The list hides those
+/// containers, and one that stays behind keeps the ports of its pod taken.
+pub fn with_infra(list: Option<&Value>, mut stop: Vec<String>) -> Vec<String> {
+    let rows: Vec<&Value> = list.and_then(Value::as_array).into_iter().flatten().filter(|c| !s(c, "InfraId").is_empty()).collect();
+    let going = |c: &Value| stop.iter().any(|id| id == s(c, "Id"));
+    let up = |c: &Value| can_stop(s(c, "State")) || can_resume(s(c, "State"));
+    let mut infra: Vec<String> = rows.iter().filter(|c| going(c)).map(|c| s(c, "InfraId").to_string())
+        .filter(|i| !rows.iter().any(|c| s(c, "InfraId") == i && up(c) && !going(c))).collect();
+    infra.sort();
+    infra.dedup();
+    stop.append(&mut infra);
+    stop
+}
+pub fn can_start(state: &str) -> bool { !can_stop(state) && !can_resume(state) && !matches!(state, "removing" | "dead") }
+
+/// "healthy", "unhealthy" or "starting", for a running container with a health check. Every engine that has them puts it at the end of
+/// Status: "Up 5 minutes (healthy)", with "(health: starting)" in Docker and "(starting)" in Podman. nerdctl never shows it.
+pub fn health(c: &Value) -> Option<&'static str> {
+    let (_, h) = s(c, "Status").strip_prefix("Up ")?.rsplit_once('(')?;
+    ["healthy", "unhealthy", "starting"].into_iter().find(|x| h.trim_start_matches("health: ").trim_end_matches(')') == *x)
 }
 
 /// Opens an interactive shell (bash if the image has it, else sh) in a new console window.
 /// A quick probe first, so a container without a shell or not running gives a readable error instead of a window that flashes shut.
 pub fn open_shell(id: &str) -> Result<(), String> {
-    run(&["exec", id, "sh", "-c", "true"]).map_err(|e| tf!("Cannot open a shell: {error}", error = e))?;
+    run_within(&["exec", id, "sh", "-c", "true"], 15).map_err(|e| tf!("Cannot open a shell: {error}", error = e))?;
     #[cfg(target_os = "macos")]
-    { mac_terminal(&shell_line(&bin(), &conn_args(engine(), &conn_name()), id)) }
+    { mac_terminal(&shell_line(&bin(), &conn_args(engine(), &conn_name(engine())), id)) }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -492,8 +716,18 @@ pub fn first_name(v: &Value) -> String {
         .to_string()
 }
 
-/// Each published port as (text like "18090-18092:80-82", host port to open in a browser). Only tcp ports get one; for a range it is the first.
-pub fn port_items(v: &Value) -> Vec<(String, Option<u64>)> {
+/// The host part of a link to a port bound to `ip`: that address, or for one bound to this machine or to every address the engine's own host.
+fn port_host(ip: &str, remote: &str) -> String {
+    let ip = ip.trim_matches(['[', ']']);
+    match if is_local(ip) { remote } else { ip } {
+        "" => "localhost".into(),
+        h if h.contains(':') => format!("[{h}]"),
+        h => h.into(),
+    }
+}
+
+/// Each published port as (text like "18090-18092:80-82", address to open in a browser). Only tcp ports get one; for a range it is the first port's.
+pub fn port_items(v: &Value) -> Vec<(String, Option<String>)> {
     let list = v.get("Ports").and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[]);
     list.iter()
         .map(|p| {
@@ -501,7 +735,7 @@ pub fn port_items(v: &Value) -> Vec<(String, Option<u64>)> {
             let r = g("range").max(1);
             let span = |x: u64| if r > 1 { format!("{x}-{}", x + r - 1) } else { x.to_string() };
             let (proto, tcp) = match p.get("protocol").and_then(Value::as_str) { None | Some("" | "tcp") => (String::new(), true), Some(x) => (format!("/{x}"), false) };
-            (format!("{}:{}{proto}", span(g("host_port")), span(g("container_port"))), (tcp && g("host_port") > 0).then(|| g("host_port")))
+            (format!("{}:{}{proto}", span(g("host_port")), span(g("container_port"))), (tcp && g("host_port") > 0).then(|| format!("http://{}:{}", port_host(s(p, "host_ip"), &REMOTE.read().unwrap().1), g("host_port"))).filter(|u| url_ok(u)))
         })
         .collect()
 }
@@ -567,7 +801,7 @@ fn wsl_pkg(action: &str, on_line: impl FnMut(String)) -> Result<String, String> 
     let w = wsl_words(&b).ok_or(t("not a WSL CLI"))?;
     let mut c = base("wsl.exe".into());
     c.args(wsl_root(&w)).args(["sh", "-c", WSL_PKG, "sh", action, w[w.len() - 1]]);
-    let (code, out, err) = stream(c, on_line)?;
+    let (code, out, err) = stream(c, &false.into(), on_line).map_err(|e| e.to_string())?;
     match code {
         Some(0) => Ok(out.trim().to_string()),
         Some(4) => Err(tf!("{cli} was not installed from a package, so Tender cannot update it", cli = w[w.len() - 1])),
@@ -576,31 +810,47 @@ fn wsl_pkg(action: &str, on_line: impl FnMut(String)) -> Result<String, String> 
     }
 }
 
-/// Runs a command and hands each output line to on_line as it comes, so the user sees progress.
-/// Progress bars redraw with carriage returns, so those end a line too. Returns exit code, stdout and stderr.
-fn stream(mut c: Command, mut on_line: impl FnMut(String)) -> Result<(Option<i32>, String, String), String> {
+/// Runs a command and hands its output to on_line as it comes, both pipes together, so the user sees progress: the newest line,
+/// at most 10 times a second (nerdctl redraws a whole table that often). Progress bars redraw with carriage returns, so those end a line too.
+/// Setting `stop` kills it. Returns exit code, stdout and stderr.
+fn stream(mut c: Command, stop: &std::sync::atomic::AtomicBool, mut on_line: impl FnMut(String)) -> std::io::Result<(Option<i32>, String, String)> {
     use std::io::Read;
     use std::process::Stdio;
-    let mut p = c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| e.to_string())?;
-    let mut err = p.stderr.take().ok_or("no stderr")?;
-    let errs = std::thread::spawn(move || { let mut s = String::new(); let _ = err.read_to_string(&mut s); s });
-    let mut out = p.stdout.take().ok_or("no stdout")?;
-    let (mut all, mut line, mut buf) = (String::new(), Vec::new(), [0u8; 4096]);
-    let mut flush = |line: &mut Vec<u8>, all: &mut String| {
-        let l = String::from_utf8_lossy(line).trim().to_string();
-        line.clear();
-        if l.chars().count() > 1 { all.push_str(&l); all.push('\n'); on_line(l); } // skips winget's one-character spinner
-    };
-    loop {
-        let n = out.read(&mut buf).unwrap_or(0);
-        if n == 0 { break; }
-        for &b in &buf[..n] {
-            if b == b'\n' || b == b'\r' { flush(&mut line, &mut all); } else { line.push(b); }
+    use std::sync::mpsc;
+    const TICK: std::time::Duration = std::time::Duration::from_millis(100);
+    let mut p = c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    fn send_lines(mut r: impl Read, i: usize, tx: mpsc::Sender<(usize, Vec<u8>)>) {
+        let (mut line, mut buf) = (vec![], [0u8; 4096]);
+        while let Ok(n @ 1..) = r.read(&mut buf) {
+            for &b in &buf[..n] {
+                if b != b'\n' && b != b'\r' { line.push(b); } else if tx.send((i, std::mem::take(&mut line))).is_err() { return; }
+            }
         }
+        let _ = tx.send((i, line));
     }
-    flush(&mut line, &mut all);
-    let code = p.wait().map_err(|e| e.to_string())?.code();
-    Ok((code, all, errs.join().unwrap_or_default()))
+    let (tx, rx) = mpsc::channel();
+    if let (Some(o), Some(e)) = (p.stdout.take(), p.stderr.take()) {
+        let tx2 = tx.clone();
+        std::thread::spawn(move || send_lines(o, 0, tx));
+        std::thread::spawn(move || send_lines(e, 1, tx2));
+    }
+    let (mut text, mut next, mut shown, mut at) = ([String::new(), String::new()], None, String::new(), None::<std::time::Instant>);
+    loop {
+        match rx.recv_timeout(TICK) {
+            Ok((i, line)) => {
+                let l = clean(&String::from_utf8_lossy(&line)).trim().to_string();
+                if l.chars().count() > 1 { text[i].push_str(&l); text[i].push('\n'); next = Some(l); } // skips winget's one-character spinner
+            }
+            // Ended and silent: a process it left behind can hold the pipes open.
+            Err(mpsc::RecvTimeoutError::Timeout) => if p.try_wait()?.is_some() { break; },
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+        if stop.load(std::sync::atomic::Ordering::Relaxed) { let _ = p.kill(); next = None; break; }
+        if at.is_none_or(|t| t.elapsed() >= TICK) && let Some(l) = next.take().filter(|l| *l != shown) { on_line(l.clone()); (shown, at) = (l, Some(std::time::Instant::now())); }
+    }
+    if let Some(l) = next.filter(|l| *l != shown) { on_line(l); }
+    let [out, err] = text;
+    Ok((p.wait()?.code(), out, err))
 }
 
 /// "docker.io 29.1.3-0ubuntu3 29.1.4-0ubuntu1" -> an Update; same versions mean nothing newer.
@@ -652,10 +902,18 @@ pub fn latest_release(repo: &str, current: &str) -> Result<Update, String> {
     })
 }
 
-/// Only GitHub release pages and the app's own published ports (http://localhost:<port>) may be opened.
+/// A host a port link may lead to: this machine, an IP address, or the remote engine's own host if that is a plain name.
+fn host_ok(h: &str) -> bool {
+    match h.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
+        Some(v6) => v6.parse::<std::net::Ipv6Addr>().is_ok(),
+        None => h == "localhost" || h.parse::<std::net::Ipv4Addr>().is_ok() || h == REMOTE.read().unwrap().1 && !h.is_empty() && h.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-'),
+    }
+}
+
+/// Only GitHub release pages and the engine's own published ports (http://<host>:<port>) may be opened.
 fn url_ok(url: &str) -> bool {
-    let local = url.strip_prefix("http://localhost:").is_some_and(|p| (1..=5).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_digit()));
-    (local || url.starts_with("https://github.com/")) && !url.contains(|c: char| c.is_whitespace() || "&|^<>\"%".contains(c))
+    let port = url.strip_prefix("http://").and_then(|r| r.rsplit_once(':')).is_some_and(|(h, p)| host_ok(h) && (1..=5).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_digit()));
+    (port || url.starts_with("https://github.com/")) && !url.contains(|c: char| c.is_whitespace() || "&|^<>\"%".contains(c))
 }
 
 /// Opens a link in the default browser; see `url_ok` for what is allowed (on Windows the URL goes through cmd).
@@ -692,14 +950,14 @@ pub fn upgrade_cli(on_line: impl FnMut(String)) -> Result<String, String> {
         let id = match e { Engine::Podman => "Podman.CLI", Engine::Docker => "Docker.DockerCLI", Engine::Nerdctl => return Err(t("nerdctl has no winget package").into()) };
         let mut c = base("winget".into());
         c.args(["upgrade", "--id", id, "--exact", "--silent", "--disable-interactivity", "--accept-package-agreements", "--accept-source-agreements"]);
-        let (code, out, _) = stream(c, on_line).map_err(|err| tf!("winget not found ({err}); update {engine} the way you installed it", err = err, engine = e.label()))?;
+        let (code, out, _) = stream(c, &false.into(), on_line).map_err(|err| tf!("winget not found ({err}); update {engine} the way you installed it", err = err, engine = e.label()))?;
         if code == Some(0) { Ok(tf!("{engine} updated with winget", engine = e.label())) } else { Err(format!("{}\n{}", tf!("winget could not update {engine}:", engine = e.label()), last_lines(&out))) }
     }
     #[cfg(target_os = "macos")]
     {
         let mut c = base("brew".into());
         c.args(["upgrade", e.cli()]);
-        let (code, out, err) = stream(c, on_line).map_err(|err| tf!("Homebrew not found ({err}); update {engine} the way you installed it", err = err, engine = e.label()))?;
+        let (code, out, err) = stream(c, &false.into(), on_line).map_err(|err| tf!("Homebrew not found ({err}); update {engine} the way you installed it", err = err, engine = e.label()))?;
         if code == Some(0) { Ok(tf!("{engine} updated with Homebrew", engine = e.label())) } else { Err(last_lines(&format!("{out}\n{err}"))) }
     }
     #[cfg(not(any(windows, target_os = "macos")))]
@@ -710,7 +968,10 @@ pub fn upgrade_cli(on_line: impl FnMut(String)) -> Result<String, String> {
 #[derive(Clone, Default, Debug)]
 pub struct Stat {
     pub id: String,
+    /// 100 is one core kept busy, so it can go up to 100 times `cores`.
     pub cpu: f64,
+    /// See `cores`: the CLI does not print it with the rest.
+    pub cores: u64,
     pub mem: u64,
     pub mem_limit: u64,
     pub mem_pct: f64,
@@ -732,6 +993,13 @@ pub fn parse_bytes(t: &str) -> u64 {
     (n * mul) as u64
 }
 
+/// "1.624GB (65%)" in the units every other size is shown in: "1.5 GB (65%)".
+pub fn size_text(t: &str) -> String {
+    if !t.starts_with(|c: char| c.is_ascii_digit()) { return t.into(); }
+    let (size, rest) = t.split_once(' ').unwrap_or((t, ""));
+    format!("{} {rest}", human_size(parse_bytes(size))).trim_end().into()
+}
+
 fn parse_pair(t: &str) -> (u64, u64) {
     let mut p = t.split('/');
     (parse_bytes(p.next().unwrap_or("")), parse_bytes(p.next().unwrap_or("")))
@@ -745,6 +1013,7 @@ pub fn parse_stats(v: &Value) -> Vec<Stat> {
         Stat {
             id: s(r, "id").to_string(),
             cpu: pct(s(r, "cpu_percent")),
+            cores: 0,
             mem, mem_limit,
             mem_pct: pct(s(r, "mem_percent")),
             net: parse_pair(s(r, "net_io")),
@@ -754,8 +1023,12 @@ pub fn parse_stats(v: &Value) -> Vec<Stat> {
     }).collect()).unwrap_or_default()
 }
 
-/// Time since a unix timestamp without the word "ago" ("3 h", "2 d").
+/// 1990. Anything older is a zero date (year 1, 1970) or a build tool's fixed one (1980), not when something happened.
+const OLDEST: i64 = 631_152_000;
+
+/// Time since a unix timestamp without the word "ago" ("3 h", "2 d"). Empty for a date that says nothing, see OLDEST.
 pub fn since(unix: i64) -> String {
+    if unix < OLDEST { return String::new(); }
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
     let d = (now - unix).max(0);
     match d {
@@ -777,7 +1050,9 @@ pub fn human_size(b: u64) -> String {
     format!("{x:.1} PB")
 }
 
+/// "2 d ago", or empty for a date that says nothing, see OLDEST.
 pub fn ago(unix: i64) -> String {
+    if unix < OLDEST { return String::new(); }
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
@@ -816,6 +1091,62 @@ mod tests {
         assert!(t.elapsed().as_secs() < 3);
         let mut c = if cfg!(windows) { let mut c = Command::new("cmd"); c.args(["/c", "echo", "hi"]); c } else { let mut c = Command::new("echo"); c.arg("hi"); c };
         assert_eq!(String::from_utf8_lossy(&output_within(&mut c, 10).unwrap().unwrap().stdout).trim(), "hi");
+    }
+
+    #[test]
+    fn a_process_left_holding_the_pipe_does_not_block() {
+        let mut c = if cfg!(windows) { let mut c = Command::new("cmd"); c.args(["/c", "echo hi& start /b ping -n 8 127.0.0.1"]); c } else { let mut c = Command::new("sh"); c.args(["-c", "echo hi; sleep 7 &"]); c };
+        let t = std::time::Instant::now();
+        let out = output_within(&mut c, 6).unwrap().expect("the command itself ended");
+        assert!(t.elapsed().as_secs() < 5 && String::from_utf8_lossy(&out.stdout).starts_with("hi"), "{:?} {out:?}", t.elapsed());
+    }
+
+    #[test]
+    fn the_reason_of_a_failure_comes_first() {
+        let run = "Unable to find image 'error-page:1' locally\ndocker: Error response from daemon: pull access denied\n\nRun 'docker run --help' for more information";
+        assert_eq!(reason_first(run), "docker: Error response from daemon: pull access denied\nUnable to find image 'error-page:1' locally\n\nRun 'docker run --help' for more information");
+        let nerdctl = "time=\"x\" level=warning msg=\"error reading config\"\ntime=\"x\" level=fatal msg=\"no such image\"";
+        assert!(reason_first(nerdctl).starts_with("time=\"x\" level=fatal"));
+        for same in ["Error response from daemon: No such container: a\nError response from daemon: No such container: b", "Cannot connect to the Docker daemon", "There is no distribution with the supplied name.\r\nError code: Wsl/Service/WSL_E_DISTRO_NOT_FOUND\r\nIf this error was unexpected, please file an issue", ""] { assert_eq!(reason_first(same), same); }
+    }
+
+    #[test]
+    fn log_lines_are_cleaned_and_stamped() {
+        // Recorded from Docker 29 (docker logs -t): colours, a progress bar, a window title, a link, a tab, an empty line.
+        let raw = "2026-12-22T09:41:27.030464604Z \x1b[32mINFO\x1b[0m green\n2026-12-22T09:41:27.030480576Z 10%\r50%\r100% done\r\n2026-12-22T09:41:27.030482084Z \x1b]0;title\x07after\n\
+                   2026-12-22T09:41:27.030483009Z \x1b]8;;http://x\x1b\\link\x1b]8;;\x1b\\ end\n2026-12-22T09:41:27.030483898Z a\tb\n2026-12-22T09:41:27.030484609Z \n2026-12-22T09:41:27.03Z bar 1\r\x1b[2Kbar 2\r\x1b[K";
+        assert_eq!(log_view(raw, false), "INFO green\n100% done\nafter\nlink end\na\tb\n\nbar 2");
+        assert!(log_view(raw, true).starts_with("2026-12-22 09:41:27 INFO green\n2026-12-22 09:41:27 100% done\n"));
+        assert_eq!(log_view("2026-12-19T20:42:59.541959000+02:00 hello", true), "2026-12-19 20:42:59 hello");
+        // No stamp of the engine's: the whole line stays.
+        for l in ["plain text", "2026-12-19 no T", "2026-12-19T20:42:59 no zone", "é 2026", ""] { assert_eq!((log_view(l, true), log_view(l, false)), (l.into(), l.into())); }
+        // Broken and rare sequences take nothing else with them.
+        assert_eq!(clean("a\x1b[31\x1b[1mb\x1b(Bc\x1b7d\x1b"), "abcd");
+        assert_eq!(clean("x\x1b\x1b[0my\x07\u{9b}\u{0}z"), "xyz");
+    }
+
+    #[test]
+    fn a_prune_says_what_it_freed() {
+        assert_eq!(reclaimed("Deleted Images:\ndeleted: sha256:1\n\nTotal reclaimed space: 1.624GB\n"), Some("1.5 GB".into()));
+        assert_eq!(reclaimed("ID\tRECLAIMABLE\nabc\ttrue\nTotal:\t12.5kB"), Some("12.2 KB".into())); // builder prune
+        for none in ["Total reclaimed space: 0B", "demo-tender-vol", ""] { assert_eq!(reclaimed(none), None, "{none}"); }
+        assert_eq!((size_text("1.624GB (65%)"), size_text("0B"), size_text("N/A")), ("1.5 GB (65%)".into(), "0 B".into(), "N/A".into()));
+    }
+
+    #[test]
+    fn dates_that_say_nothing_are_left_out() {
+        let docker_zero = crate::docker::parse_time("0001-01-01 00:00:00 +0000 UTC");
+        for d in [docker_zero, 0, 315_532_801] { assert_eq!((ago(d), since(d)), (String::new(), String::new()), "{d}"); }
+        assert!(ago(OLDEST).ends_with(" d ago") && since(OLDEST).contains(" d "));
+    }
+
+    #[test]
+    fn the_host_of_a_connection() {
+        for (uri, host) in [("ssh://me@10.0.0.5:22/run/podman/podman.sock", "10.0.0.5"), ("ssh://build-box", "build-box"), ("tcp://[fd00::5]:2375", "fd00::5"), ("tcp://box.lan:2376", "box.lan"),
+            ("unix:///var/run/docker.sock", ""), ("npipe:////./pipe/docker_engine", ""), ("ssh://core@127.0.0.1:53942/run/x.sock", ""), ("tcp://localhost:2375", ""), ("", "")] { assert_eq!(remote_host(uri), host, "{uri}"); }
+        assert_eq!(["", "0.0.0.0", "::", "[::]", "127.0.0.1", "192.168.1.5", "fd00::5"].map(|ip| port_host(ip, "")), ["localhost", "localhost", "localhost", "localhost", "localhost", "192.168.1.5", "[fd00::5]"]);
+        assert_eq!(["", "192.168.1.5"].map(|ip| port_host(ip, "box.lan")), ["box.lan", "192.168.1.5"]);
+        assert_eq!(port_host("0.0.0.0", "fd00::5"), "[fd00::5]");
     }
 
     #[test]
@@ -919,7 +1250,7 @@ mod tests {
         let st = parse_stats(&json(&["stats", "--no-stream", "--format", "json"]).unwrap());
         assert!(st.iter().any(|x| id.starts_with(&x.id)), "stats keyed by short id");
         std::thread::sleep(std::time::Duration::from_secs(1));
-        assert!(logs(&id).unwrap().contains("hello"), "logs");
+        assert!(logs(&id, 500).unwrap().contains("hello"), "logs");
         assert!(run(&["inspect", &id]).unwrap().contains("demo-tender-smoke"), "inspect");
         run(&["exec", &id, "sh", "-c", "true"]).expect("shell probe");
         for a in [["stop", id.as_str()], ["start", id.as_str()], ["restart", id.as_str()]] { run(&a).unwrap_or_else(|err| panic!("{a:?}: {err}")); }
@@ -960,6 +1291,8 @@ mod tests {
         let e = "2026-12-19T10:00:02Z second-err";
         assert_eq!(merge_logs(o, e), "2026-12-19T10:00:01Z first\n2026-12-19T10:00:02Z second-err\n2026-12-19T10:00:03Z third");
         assert_eq!(merge_logs("", ""), "");
+        // A line without a stamp stays with the one before it, whatever it starts with.
+        assert_eq!(merge_logs("warning first\n2026-12-19T10:00:01Z a\nTraceback: x\n2026-12-19T10:00:03Z c", e), "warning first\n2026-12-19T10:00:01Z a\nTraceback: x\n2026-12-19T10:00:02Z second-err\n2026-12-19T10:00:03Z c");
         // nerdctl trims trailing zeros: .97 is .970, before .975; a stamp with no fraction is .000.
         assert_eq!(merge_logs("2026-12-19T18:42:06.97Z a\n2026-12-19T18:42:07Z c", "2026-12-19T18:42:06.975Z b\n2026-12-19T18:42:06Z z"),
             "2026-12-19T18:42:06Z z\n2026-12-19T18:42:06.97Z a\n2026-12-19T18:42:06.975Z b\n2026-12-19T18:42:07Z c");
@@ -979,18 +1312,22 @@ mod tests {
 
     #[test]
     fn only_github_and_local_ports_open() {
-        for u in ["https://github.com/a/b/releases/tag/v1", "http://localhost:18090", "http://localhost:5"] { assert!(url_ok(u), "{u}"); }
-        for u in ["http://localhost:", "http://localhost:80/x", "http://localhost:80&calc", "http://localhost:123456", "http://localhost.evil.com:80", "https://evil.com/", "file:///c:/x.exe", "https://github.com/a b"] { assert!(!url_ok(u), "{u}"); }
+        let _t = super::fake_engine::TURN.lock().unwrap_or_else(|p| p.into_inner()); // the remote host is process-wide
+        for u in ["https://github.com/a/b/releases/tag/v1", "http://localhost:18090", "http://localhost:5", "http://192.168.1.5:80", "http://[fd00::5]:80"] { assert!(url_ok(u), "{u}"); }
+        for u in ["http://localhost:", "http://localhost:80/x", "http://localhost:80&calc", "http://localhost:123456", "http://localhost.evil.com:80", "http://build-box:80", "http://:80", "http://[::1&calc]:80", "http://[fe80::1%eth0]:80", "http://1.2.3.4&calc:80", "https://evil.com/", "file:///c:/x.exe", "https://github.com/a b"] { assert!(!url_ok(u), "{u}"); }
     }
 
     #[test]
     fn tcp_ports_link_to_their_first_host_port() {
+        let _t = super::fake_engine::TURN.lock().unwrap_or_else(|p| p.into_inner());
         let c = serde_json::json!({ "Ports": [
             { "host_port": 18090, "container_port": 80, "range": 3, "protocol": "tcp" },
             { "host_port": 15353, "container_port": 53, "protocol": "udp" },
-            { "host_port": 5432, "container_port": 5432 }] });
-        assert_eq!(port_items(&c), vec![("18090-18092:80-82".to_string(), Some(18090)), ("15353:53/udp".to_string(), None), ("5432:5432".to_string(), Some(5432))]);
+            { "host_ip": "127.0.0.1", "host_port": 5432, "container_port": 5432 }] });
+        assert_eq!(port_items(&c), vec![("18090-18092:80-82".to_string(), Some("http://localhost:18090".to_string())), ("15353:53/udp".to_string(), None), ("5432:5432".to_string(), Some("http://localhost:5432".to_string()))]);
         assert_eq!(ports(&c), "18090-18092:80-82, 15353:53/udp, 5432:5432");
+        let c = serde_json::json!({ "Ports": [{ "host_ip": "192.168.1.5", "host_port": 80, "container_port": 80 }, { "host_ip": "fe80::1%eth0", "host_port": 81, "container_port": 81 }] });
+        assert_eq!(port_items(&c), vec![("80:80".to_string(), Some("http://192.168.1.5:80".to_string())), ("81:81".to_string(), None)], "no link that would not open");
     }
 
     #[test]
@@ -1014,11 +1351,11 @@ mod tests {
 /// The real backend driven against `examples/fake_engine.rs` (built by `cargo test`) answering from `tests/fixtures/<engine>.txt`.
 /// No engine needs to be installed or running; the CLI path is only set in memory, never in the user's settings.
 #[cfg(test)]
-mod fake_engine {
+pub(crate) mod fake_engine {
     use super::*;
 
     /// set_binary and set_engine are process-wide, so these tests take turns.
-    static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    pub(crate) static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     /// Points the backend at a copy of the fake named after `e`; returns the copy's call log.
     fn use_fake(e: Engine) -> std::path::PathBuf {
@@ -1056,23 +1393,29 @@ mod fake_engine {
         // Docker 29 lists each port of a published range on its own, with IPv4 and IPv6 rows.
         assert_eq!(ports(web), "15353:53/udp, 18090:80, 18091:81, 18092:82");
         let i = rows(&["images", "--format", "json"]);
-        assert_eq!(i.len(), 1, "two tags of one image merge");
+        assert_eq!(i.len(), 3, "two tags of one image merge, and the untagged image Docker 29 lists only on request is there");
         assert_eq!(i[0]["Names"], serde_json::json!(["demo-tender/alpine:extra", "alpine:3.21"]));
+        assert_eq!(i[1]["Names"], serde_json::json!(["postgres@sha256:2762d2f8b44d58d8c7a90355ee21650a00713ea10f5e5e415a63af70e90fb703"]), "pulled by digest");
+        assert_eq!((i[2]["Names"].clone(), i[2]["Size"].as_u64()), (serde_json::json!([]), Some(736_000_000)));
         assert_eq!(s(&rows(&["volume", "ls", "--format", "json"])[0], "Name"), "demo-tender-vol");
         let c = connections().unwrap();
         assert_eq!((c[0].name.as_str(), c[0].default), ("default", true));
         let n = rows(&["network", "ls", "--format", "json"]);
-        assert_eq!((n[0]["subnets"][0]["subnet"].as_str(), n[1]["subnets"][0]["subnet"].as_str()), (Some("172.17.0.0/16"), Some("172.18.0.0/16")));
+        assert_eq!((n[0]["subnets"][0]["subnet"].as_str(), n[1]["subnets"][0]["subnet"].as_str()), (Some("172.17.0.0/16"), Some("172.18.0.0/16")), "though inspect failed over the third, removed meanwhile");
+        assert_eq!((s(&n[2], "name"), n[2].get("subnets")), ("demo-tender-gone", None));
         assert!(rows(&["pod", "ps", "--format", "json"]).is_empty());
         let st = parse_stats(&json(&["stats", "--no-stream", "--format", "json"]).unwrap());
         assert!(s(web, "Id").starts_with(&st[0].id));
         assert_eq!(json(&["info", "--format", "json"]).unwrap()["host"]["cpus"], 24);
-        assert_eq!(rows(&["system", "df", "--format", "json"])[0]["RawSize"], 1_738_000_000u64);
+        let df = rows(&["system", "df", "--format", "json"]);
+        assert_eq!((df[0]["RawSize"].as_u64(), s(&df[0], "Reclaimable")), (Some(1_738_000_000), "1.6 GB (99%)"), "in the units of the size next to it");
+        assert_eq!(reclaimed(&run(&["volume", "prune", "-a", "-f"]).unwrap()), Some("1.5 GB".into()));
+        assert!(run(&["run", "-d", "demo-tender/nope:1"]).unwrap_err().starts_with("docker: Error response from daemon: pull access denied"));
         // One `system df -v` puts each volume's size and users into the list rows the Volumes tab draws.
         let v = volumes_with_usage(json(&["volume", "ls", "--format", "json"]).unwrap(), None);
         assert_eq!((v[0]["UsedSize"].as_u64(), v[0]["UsedBy"].as_u64()), (Some(3_000_000), Some(0)));
         assert_eq!(volumes_with_usage(v.clone(), Some(&v)), v, "a timed poll reuses the sizes it has");
-        assert!(logs(s(web, "Id")).unwrap().ends_with("Z hello\n2026-12-19T18:40:07.081496064Z oops"));
+        assert!(logs(s(web, "Id"), 500).unwrap().ends_with("Z hello\n2026-12-19T18:40:07.081496064Z oops"));
         // What the Remove buttons send: -v takes anonymous volumes along (checked live: named volumes stay).
         let rm = |ids: &[&str]| { let a = crate::views::rm_args(&ids.iter().map(|i| i.to_string()).collect::<Vec<_>>()); run(&a.iter().map(String::as_str).collect::<Vec<_>>()) };
         let (a, b) = ("e2a08522a7c16d5d3237b9e56ff1721ea60e8438336842aa4a25bfe60a76f59c", "f53c2f42cce1470e7f0044222e5a551ce91a9788672b5764729df9819d5a79b0");
@@ -1080,12 +1423,25 @@ mod fake_engine {
         assert_eq!(rm(&["missing"]).unwrap_err(), "Error response from daemon: No such container: missing");
         // With a context chosen, `--context <name>` is the first argument of every command, logs included.
         set_connection("docker", "work");
-        let _ = (run(&["ps"]), query(&["info"]), logs("x"), connections());
+        let _ = (run(&["ps"]), query(&["info"]), logs("x", 500), connections());
+        assert!(json(&["system", "df", "--format", "json"]).is_err(), "Docker's df error is reported");
+        assert!(json(&["info", "--format", "json"]).unwrap_err().starts_with("permission denied"), "not a page of zeros");
+        // Auto probes the context the user picked, not Docker's default, and leaves other engines alone.
+        assert_eq!((ps_probe(Engine::Docker).join(" "), ps_probe(Engine::Podman).join(" ")), ("--context work ps".into(), "ps".into()));
+        // The container list learns where the context leads; ports bound to every address are then at that host.
+        let port = |ip: &str| port_items(&serde_json::json!({ "Ports": [{ "host_ip": ip, "host_port": 80, "container_port": 80 }] })).remove(0).1.unwrap();
+        assert_eq!(port("0.0.0.0"), "http://localhost:80");
+        let _ = (json(&["ps", "-a", "--format", "json"]), json(&["ps", "-a", "--format", "json"]));
+        assert_eq!((port("0.0.0.0"), port("10.0.0.9")), ("http://build-box.lan:80".into(), "http://10.0.0.9:80".into()));
+        assert!(url_ok("http://build-box.lan:80") && !url_ok("http://build-box:80"));
         // A name picked under Podman (Auto now finding Docker) is not passed: it would aim every command at nothing.
         set_connection("podman", "elsewhere");
         let _ = run(&["version"]);
         set_connection("", "");
+        let _ = json(&["ps", "-a", "--format", "json"]);
+        assert_eq!(port("0.0.0.0"), "http://localhost:80", "back on the default context");
         let calls = std::fs::read_to_string(log).unwrap();
+        assert_eq!(calls.matches("context ls").count(), 5, "two by the test itself, and only one per change of connection: {calls}");
         assert!(calls.contains("--context work ps\n") && calls.contains("--context work info\n") && calls.contains("--context work logs --tail 500 -t x\n"), "{calls}");
         assert!(calls.contains("\ncontext ls --format {{json .}}\n") && !calls.contains("--context work context"), "the list is read without the flag: {calls}");
         assert!(calls.contains("\nversion\n") && !calls.contains("elsewhere"), "another engine's connection is ignored: {calls}");
@@ -1106,6 +1462,9 @@ mod fake_engine {
         assert_eq!((n[0]["subnets"][0]["subnet"].as_str(), n[1]["subnets"][0]["subnet"].as_str()), (Some("10.4.1.0/24"), Some("10.4.0.0/24")));
         assert_eq!(rows(&["system", "df", "--format", "json"]).len(), 4, "nerdctl 2.4 has system df; BuildKit warnings go to stderr");
         assert_eq!(parse_stats(&json(&["stats", "--no-stream", "--format", "json"]).unwrap())[0].id, "6f2715e9e867");
+        assert!(n.iter().all(|n| s(n, "driver").is_empty()), "nerdctl has no driver column: left empty, not made up");
+        // An old nerdctl does not know -a, and takes named volumes without it.
+        assert_eq!(run(&["volume", "prune", "-a", "-f"]).unwrap(), "Deleted Volumes:\ndemo-tender-vol");
         // nerdctl exits 0 with empty stdout for `rm -f` of a missing container: that is reported, not shown as done.
         assert_eq!(run(&["rm", "-f", "-v", "missing"]).unwrap_err(), "Nothing was removed: the container is already gone");
         set_connection("docker", "work");
@@ -1114,24 +1473,79 @@ mod fake_engine {
     }
 
     #[test]
+    fn stopping_the_last_of_a_pod_stops_its_infra_container() {
+        let c = |id: &str, state: &str, infra: &str| serde_json::json!({ "Id": id, "State": state, "InfraId": infra });
+        let list = Value::Array(vec![c("a", "running", "I"), c("b", "running", "I"), c("d", "exited", "I"), c("e", "running", "J"), c("f", "paused", "J"), c("g", "running", "")]);
+        let stop = |ids: &str| with_infra(Some(&list), ids.split(' ').map(String::from).collect()).join(" ");
+        assert_eq!(stop("stop a b"), "stop a b I");
+        assert_eq!(stop("stop a"), "stop a", "b still needs it");
+        assert_eq!(stop("stop e"), "stop e", "so does a paused one");
+        assert_eq!(stop("stop a b e g"), "stop a b e g I");
+        assert_eq!(with_infra(None, vec!["stop".into(), "a".into()]), ["stop", "a"]);
+    }
+
+    #[test]
     fn podman_json_is_read_as_is() {
         let _t = TURN.lock().unwrap_or_else(|p| p.into_inner());
-        use_fake(Engine::Podman);
+        let log = use_fake(Engine::Podman);
+        assert_eq!((cores(), cores()), (24, 24));
+        assert_eq!(std::fs::read_to_string(log).unwrap().matches("info").count(), 1, "asked once");
         let c = rows(&["ps", "-a", "--format", "json"]);
-        assert_eq!(c.len(), 4, "the pod's infra container is listed too");
+        assert_eq!(c.len(), 3, "the pod's infra container is left out: Podman refuses to remove it without its pod");
         let web = c.iter().find(|c| first_name(c) == "demo-tender-web").unwrap();
         assert_eq!(ports(web), "18290-18292:80-82, 15553:53/udp");
-        assert_eq!(c.iter().filter(|c| s(c, "PodName") == "demo-tender-pod").count(), 2);
+        assert_eq!(c.iter().filter(|c| s(c, "PodName") == "demo-tender-pod").count(), 1);
+        let infra = s(c.iter().find(|c| s(c, "PodName") == "demo-tender-pod").unwrap(), "InfraId");
+        assert!(infra.starts_with("f9a6e43b3664") && s(web, "InfraId").is_empty(), "only members of the pod know its infra container");
         assert!(c.iter().all(|c| c["ExitCode"].is_i64()), "podman reports ExitCode itself");
         assert_eq!(s(&rows(&["pod", "ps", "--format", "json"])[0], "Name"), "demo-tender-pod");
         assert_eq!(s(&rows(&["machine", "list", "--format", "json"])[0], "VMType"), "wsl");
         assert_eq!(parse_stats(&json(&["stats", "--no-stream", "--format", "json"]).unwrap()).len(), 3);
         assert_eq!(json(&["info", "--format", "json"]).unwrap()["host"]["cpus"], 24);
-        assert_eq!(rows(&["system", "df", "--format", "json"]).len(), 3);
-        assert!(logs(s(web, "Id")).unwrap().ends_with("hello\n2026-12-19T20:42:59.542783000+02:00 oops"));
+        let df = rows(&["system", "df", "--format", "json"]);
+        assert_eq!((df.len(), s(&df[1], "Reclaimable")), (3, "24.1 KB (33%)"));
+        // Podman 5 takes every unused volume and has no -a; Podman 6 needs it.
+        assert_eq!(run(&["volume", "prune", "-a", "-f"]).unwrap(), "demo-tender-vol");
+        assert!(port_items(web)[0].1.as_deref() == Some("http://localhost:18290"), "a machine's connection is ssh to 127.0.0.1");
+        assert!(logs(s(web, "Id"), 500).unwrap().ends_with("hello\n2026-12-19T20:42:59.542783000+02:00 oops"));
         // 5.8 has no JSON for `df -v`: the first try fails (no fixture here) and the text report is read instead.
         let v = volumes_with_usage(json(&["volume", "ls", "--format", "json"]).unwrap(), None);
         assert_eq!((v[0]["UsedSize"].as_u64(), v[0]["UsedBy"].as_u64()), (Some(1_050_000), Some(1)));
         assert!(json(&["volume", "inspect", "x"]).unwrap_err().contains("no fixture"), "unknown calls fail loudly");
+    }
+    #[test]
+    fn a_pull_streams_and_can_be_cancelled() {
+        let _t = TURN.lock().unwrap_or_else(|p| p.into_inner());
+        use_fake(Engine::Docker);
+        let mut seen = vec![];
+        assert!(pull("alpine:3.21", &false.into(), |l| seen.push(l)).unwrap().contains("Pull complete"));
+        // Both pipes, cleaned, without the empty line; the newest of a burst is shown.
+        assert_eq!(seen[seen.len() - 4..], ["f18232174bc9: Pulling fs layer", "WARNING: a line on stderr", "f18232174bc9: Pull complete", "Status: Downloaded newer image for alpine:3.21"]);
+        assert_eq!(seen.iter().filter(|l| l.ends_with("fs layer")).count(), 1, "a repeated line is passed on once");
+        assert!(pull("demo-tender/nope:1", &false.into(), |_| {}).unwrap_err().starts_with("Error response from daemon: pull access denied"));
+        assert!(pull("--all-tags", &false.into(), |_| {}).unwrap_err().contains("cannot start with -"));
+        let (stop, t) = (std::sync::atomic::AtomicBool::new(false), std::time::Instant::now());
+        std::thread::scope(|sc| {
+            sc.spawn(|| { std::thread::sleep(std::time::Duration::from_millis(600)); stop.store(true, std::sync::atomic::Ordering::Relaxed); });
+            assert_eq!(pull("demo-tender/slow", &stop, |_| {}).unwrap_err(), "Cancelled", "while no output comes");
+        });
+        assert!(t.elapsed().as_secs() < 5, "{:?}", t.elapsed());
+    }
+
+    #[test]
+    fn the_typed_cli_is_tested_without_being_used() {
+        let _t = TURN.lock().unwrap_or_else(|p| p.into_inner());
+        use_fake(Engine::Nerdctl);
+        let used = bin();
+        let dir = std::env::temp_dir().join(format!("tender fake {}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let copy = dir.join(format!("docker{}", std::env::consts::EXE_SUFFIX));
+        std::fs::copy(std::path::Path::new(&used), &copy).unwrap();
+        assert!(test_cli(&format!("  \"{}\" ", copy.display())).unwrap().starts_with("Docker version 29"), "quotes, spaces around and inside");
+        assert!(test_cli("no-such-cli").unwrap_err().starts_with("Cannot run no-such-cli: "));
+        assert_eq!((bin(), engine()), (used, Engine::Nerdctl));
+        set_binary(&format!(" \"{}\"", copy.display()));
+        assert!(query(&["--version"]).is_ok(), "what passes the test also works once saved");
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

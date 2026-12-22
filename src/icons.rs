@@ -1,6 +1,6 @@
 //! Icons drawn with the painter: egui's bundled fonts have no symbol glyphs, and a font file would be one more thing to ship.
 //! Every icon is designed on a 16 x 16 grid around the centre and scaled by `size / 16`.
-use eframe::egui::{self, epaint::{Mesh, PathShape}, pos2, vec2, Color32, Painter, Pos2, Shape, Stroke};
+use eframe::egui::{self, epaint::Mesh, pos2, vec2, Color32, Painter, Pos2, Shape, Stroke};
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Icon {
@@ -56,9 +56,9 @@ pub fn paint(p: &Painter, icon: Icon, c: Pos2, size: f32, col: Color32) {
         Icon::Sun => { dot(0.0, 0.0, 3.5); for i in 0..8 { let a = (i as f32 * 45.0).to_radians(); seg((5.5 * a.cos(), 5.5 * a.sin()), (7.5 * a.cos(), 7.5 * a.sin())); } }
         Icon::Moon => {
             // Outer circle r 7 minus a circle r 6 four px to the right; they cross at +-58.8 degrees on the outer, +-93.6 on the inner.
-            let mut pts = arc(-1.5, 0.0, 7.0, 7.0, 58.8, 301.2);
-            pts.extend(arc(2.5, 0.0, 6.0, 6.0, 266.4, 93.6));
-            p.add(Shape::Path(PathShape::closed_line(pts.iter().map(|&(x, y)| q(x, y)).collect(), st)));
+            // Two open lines: joined into one, the sharp tips grow into spikes.
+            line(&arc(1.7, 0.0, 7.0, 7.0, 58.8, 301.2));
+            line(&arc(5.7, 0.0, 6.0, 6.0, 266.4, 93.6));
         }
         // The brand mark: a hull riding a wave.
         Icon::Hull => {
