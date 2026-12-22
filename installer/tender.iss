@@ -1,4 +1,4 @@
-; Windows installer for Tender, built by CI with Inno Setup:  iscc /DVersion=0.8.0 installer\tender.iss
+; Windows installer for Tender, built by CI with Inno Setup:  iscc /DVersion=0.8.1 installer\tender.iss
 ; Installs for the current user only (no admin prompt) into %LOCALAPPDATA%\Programs\Tender.
 
 #ifndef Version
