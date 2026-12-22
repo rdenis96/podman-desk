@@ -1132,7 +1132,7 @@ mod tests {
             wait
         };
         assert_eq!(settle(&[]), std::time::Duration::MAX);
-        assert_eq!(settle(&["d"]), std::time::Duration::ZERO, "a spinner turns");
+        assert_eq!(settle(&["d"]), std::time::Duration::from_millis(33), "a spinner turns, but not at the screen's refresh rate");
         assert_eq!(settle(&[]), std::time::Duration::MAX);
     }
 }

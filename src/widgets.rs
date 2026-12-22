@@ -241,7 +241,8 @@ pub fn spinner(ui: &egui::Ui, at: Rect) {
     let turn = ui.input(|i| i.time).fract() as f32 * std::f32::consts::TAU;
     let pts = (0..=20).map(|i| at.center() + egui::Vec2::angled(turn + i as f32 / 20.0 * 4.7) * (at.width() / 2.0 - 1.0)).collect();
     ui.painter().add(egui::Shape::line(pts, Stroke::new(2.0, pal_of(ui).accent)));
-    ui.ctx().request_repaint();
+    // Not on every frame: that redraws the whole window at the screen's refresh rate for as long as a pull takes.
+    ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
 }
 
 /// A spinner in the flow of a row.

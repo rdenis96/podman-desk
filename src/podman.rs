@@ -170,7 +170,8 @@ fn engine_cmd(bin: String) -> Command {
 
 fn cmd() -> Command { engine_cmd(bin()) }
 
-pub fn is_wsl() -> bool { wsl_words(&bin()).is_some() }
+/// Reads the setting, not `bin()`: that searches the whole PATH, and this runs on every frame. A CLI found there is never in WSL.
+pub fn is_wsl() -> bool { wsl_words(&BIN.read().unwrap()).is_some() }
 
 /// The distro a WSL CLI runs in: its -d argument, else the default distro as it names itself.
 #[cfg(windows)]

@@ -10,12 +10,29 @@ permissions:
   contents: read
 
 jobs:
+  # A release stays a draft until both systems have attached their files (see `publish`): "latest" must never lack one of them.
+  draft:
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - run: gh release view "$TAG" --json url || gh release create "$TAG" --draft --generate-notes --title "$TAG"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }} # via env, never spliced into the script
+
   windows:
+    needs: draft
+    if: ${{ !failure() && !cancelled() }} # also when `draft` is skipped, which it is without a tag
     runs-on: windows-latest
     permissions:
       contents: write # only used to attach the zip to a release on tags
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false # else every dependency's build script could read that write token
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo test --locked
       - run: cargo build --release --locked
@@ -55,17 +72,18 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }} # via env, never spliced into the script
-        # Both OS jobs run this; whichever is first creates the release, the other uploads into it.
-        run: |
-          gh release create "$env:TAG" tender-windows.zip Tender-Setup.exe --generate-notes --title "$env:TAG"
-          if ($LASTEXITCODE -ne 0) { gh release upload "$env:TAG" tender-windows.zip Tender-Setup.exe --clobber }
+        run: gh release upload "$env:TAG" tender-windows.zip Tender-Setup.exe --clobber
 
   macos:
+    needs: draft
+    if: ${{ !failure() && !cancelled() }}
     runs-on: macos-latest
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
       - run: cargo test --locked
@@ -131,6 +149,17 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }} # via env, never spliced into the script
-        run: |
-          gh release create "$TAG" tender-macos.zip Tender.dmg --generate-notes --title "$TAG" \
-            || gh release upload "$TAG" tender-macos.zip Tender.dmg --clobber
+        run: gh release upload "$TAG" tender-macos.zip Tender.dmg --clobber
+
+  publish:
+    needs: [windows, macos]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - run: gh release edit "$TAG" --draft=false
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}

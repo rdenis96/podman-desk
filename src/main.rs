@@ -649,7 +649,7 @@ impl App {
         std::thread::spawn(move || {
             let a: Vec<&str> = args.iter().map(String::as_str).collect();
             let is_logs = a[0] == "logs";
-            let r = if is_logs { podman::logs(a[1], tail) } else { podman::run(&a) };
+            let r = if is_logs { podman::logs(a[1], tail) } else { podman::query(&a) };
             let r = r.map(|t| match serde_json::from_str::<Value>(&t) {
                 Ok(v) if !is_logs => serde_json::to_string_pretty(&v).unwrap_or(t),
                 _ => t,
