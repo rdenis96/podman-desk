@@ -1047,7 +1047,7 @@ impl eframe::App for App {
                 let text = tf!("Tender {latest} is available (you have {current}).", latest = u.latest, current = u.current);
                 banner(ui, p.warn, Icon::Info, RichText::new(text), |ui| {
                     if action(ui, t("Later"), t("Hide until next launch"), Tone::Neutral) { tender_later = true; }
-                    if selfupdate::can_install() && action(ui, t("Update"), t("Downloads and installs it, then restarts Tender"), Tone::Primary) { tender_install = true; }
+                    if selfupdate::can_install() && action(ui, &tf!("Update to {latest}", latest = u.latest), t("Downloads and installs it, then restarts Tender"), Tone::Primary) { tender_install = true; }
                     if action(ui, t("What's new"), t("Open the release page"), Tone::Neutral) { podman::open_url(&u.url); }
                 });
             }
