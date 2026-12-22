@@ -4,6 +4,8 @@
 //!
 //! Fixture format: a line `> <args>` starts the canned stdout for exactly those arguments (joined by one space).
 //! `!> <args>` does the same for an error: the text goes to stderr and the exit code is 1.
+//! Lines of the text that start with @ are orders: `@err <text>` prints to stderr, `@sleep <ms>` waits, `@exit <code>` sets the exit code.
+//! `<ESC>` stands for the escape character.
 //! Arguments with no fixture fail with exit 125, so a typo in a test shows up instead of reading as an empty list.
 use std::io::Write;
 
@@ -27,6 +29,15 @@ fn main() {
         }
     }
     if !found { eprintln!("fake {name}: no fixture for `{args}`"); std::process::exit(125) }
-    if failed { eprint!("{body}"); std::process::exit(1) }
-    print!("{body}");
+    let mut code = i32::from(failed);
+    for line in body.replace("<ESC>", "\x1b").lines() {
+        match line.strip_prefix('@').and_then(|l| l.split_once(' ')) {
+            Some(("err", text)) => eprintln!("{text}"),
+            Some(("sleep", ms)) => std::thread::sleep(std::time::Duration::from_millis(ms.parse().expect("ms"))),
+            Some(("exit", n)) => code = n.parse().expect("exit code"),
+            _ if failed => eprintln!("{line}"),
+            _ => println!("{line}"),
+        }
+    }
+    std::process::exit(code)
 }

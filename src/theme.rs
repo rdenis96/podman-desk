@@ -15,9 +15,15 @@ pub struct Palette {
     pub muted: Color32,
     pub accent: Color32,
     pub on_accent: Color32,
+    /// Text on a button filled with `danger`.
+    pub on_danger: Color32,
+    /// Accent text on an accent tint (badges, chips, Soft buttons).
+    pub accent_ink: Color32,
     pub running: Color32,
     pub danger: Color32,
     pub warn: Color32,
+    /// Warning text on a tint of `warn`.
+    pub warn_ink: Color32,
     pub idle: Color32,
     /// The memory chart's colour.
     pub mem: Color32,
@@ -31,15 +37,15 @@ const fn hex(v: u32) -> Color32 { Color32::from_rgb((v >> 16) as u8, (v >> 8) as
 
 const DARK: Palette = Palette {
     bg: hex(0x131B26), sidebar: hex(0x0F161F), surface: hex(0x1A2431), hover: hex(0x213042), border: hex(0x253447),
-    text: hex(0xE7EEF6), muted: hex(0x8B9CB1), accent: hex(0x4FD1C5), on_accent: hex(0x062421),
-    running: hex(0x5AD68C), danger: hex(0xFF6E6E), warn: hex(0xF5B94A), idle: hex(0x6E7F95),
+    text: hex(0xE7EEF6), muted: hex(0x8B9CB1), accent: hex(0x4FD1C5), on_accent: hex(0x062421), on_danger: hex(0x2A0808), accent_ink: hex(0x4FD1C5),
+    running: hex(0x5AD68C), danger: hex(0xFF6E6E), warn: hex(0xF5B94A), warn_ink: hex(0xF5B94A), idle: hex(0x6E7F95),
     mem: hex(0x8B9CFF), code: hex(0x0B1118), track: hex(0x0D131B),
 };
 
 const LIGHT: Palette = Palette {
     bg: hex(0xF4F7FA), sidebar: hex(0xEAF0F5), surface: hex(0xFFFFFF), hover: hex(0xEEF3F8), border: hex(0xDCE4ED),
-    text: hex(0x13202F), muted: hex(0x5E6E83), accent: hex(0x0E9488), on_accent: hex(0xFFFFFF),
-    running: hex(0x16A35A), danger: hex(0xD33A3A), warn: hex(0xB7791F), idle: hex(0x8A97A8),
+    text: hex(0x13202F), muted: hex(0x566579), accent: hex(0x0A746A), on_accent: hex(0xFFFFFF), on_danger: hex(0xFFFFFF), accent_ink: hex(0x07564F),
+    running: hex(0x0F7A43), danger: hex(0xB82C2C), warn: hex(0xB7791F), warn_ink: hex(0x85520A), idle: hex(0x7D8A9B),
     mem: hex(0x5B6CF0), code: hex(0xF1F4F8), track: hex(0xE3EAF1),
 };
 
@@ -65,6 +71,8 @@ pub fn apply_theme(ctx: &egui::Context, pref: egui::ThemePreference) {
         st.spacing.item_spacing = egui::vec2(8.0, 8.0);
         st.spacing.button_padding = egui::vec2(12.0, 5.0);
         st.animation_time = 0.12;
+        // The bar runs in the margin beside the content: on its edge it would cover a panel's border.
+        st.spacing.scroll.bar_outer_margin = -9.0;
         let prop = |s| FontId::new(s, FontFamily::Proportional);
         st.text_styles.insert(TextStyle::Small, prop(12.0));
         st.text_styles.insert(TextStyle::Body, prop(13.5));

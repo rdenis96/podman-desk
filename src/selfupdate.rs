@@ -42,14 +42,14 @@ fn installed() -> Option<std::path::PathBuf> { None }
 /// Whether Update can install by itself; otherwise the banner links to the release.
 pub fn can_install() -> bool { installed().is_some() }
 
-/// Downloads the release and arranges for it to replace this copy once Tender quits. On Ok the caller must quit:
+/// Downloads the release (its page is `url`) and arranges for it to replace this copy once Tender quits. On Ok the caller must quit:
 /// a helper process waits for that, then starts the new version.
 #[cfg(windows)]
-pub fn install(u: &Update) -> Result<(), String> {
+pub fn install(url: &str) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
     let exe = installed().ok_or("this copy of Tender was not installed with Tender-Setup.exe")?;
     let setup = std::env::temp_dir().join("Tender-Setup.exe");
-    download(&asset_url(&u.url, "Tender-Setup.exe"), &setup)?;
+    download(&asset_url(url, "Tender-Setup.exe"), &setup)?;
     // Same AppId, so the silent setup reuses the install folder and the tasks picked the first time. Paths go in env vars: no quoting.
     std::process::Command::new("powershell.exe")
         .args(["-NoProfile", "-NonInteractive", "-Command",
@@ -61,7 +61,7 @@ pub fn install(u: &Update) -> Result<(), String> {
 }
 
 #[cfg(target_os = "macos")]
-pub fn install(u: &Update) -> Result<(), String> {
+pub fn install(url: &str) -> Result<(), String> {
     use std::{fs, process::Command};
     let app = installed().ok_or("this copy of Tender is not inside Tender.app")?;
     // Staged beside the app, so the swap is a rename on one volume and a folder Tender cannot write fails before anything moves.
@@ -70,7 +70,7 @@ pub fn install(u: &Update) -> Result<(), String> {
     fs::create_dir(&stage).map_err(|e| format!("cannot write next to {}: {e}", app.display()))?;
     let swapped = (|| {
         let zip = stage.join("tender.zip");
-        download(&asset_url(&u.url, "tender-macos.zip"), &zip)?;
+        download(&asset_url(url, "tender-macos.zip"), &zip)?;
         let ok = Command::new("ditto").args(["-x", "-k"]).arg(&zip).arg(stage.join("new")).status().is_ok_and(|s| s.success());
         let new = stage.join("new/Tender.app");
         if !ok || !new.is_dir() { return Err("the download did not contain Tender.app".to_string()); }
@@ -88,7 +88,7 @@ pub fn install(u: &Update) -> Result<(), String> {
 }
 
 #[cfg(not(any(windows, target_os = "macos")))]
-pub fn install(_: &Update) -> Result<(), String> { Err("Tender cannot update itself on this system".into()) }
+pub fn install(_: &str) -> Result<(), String> { Err("Tender cannot update itself on this system".into()) }
 
 #[cfg(test)]
 mod tests {

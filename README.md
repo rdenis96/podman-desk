@@ -7,7 +7,7 @@
 You don't need a terminal, and you don't need Podman Desktop or Docker Desktop. If the CLI is installed, Tender works.
 
 - **Small**: one native executable of about 7 MB, written in Rust with [egui](https://github.com/emilk/egui).
-- **Light**: about 80 MB of memory on Windows. It only polls the engine while its window is focused.
+- **Light**: about 80 MB of memory on Windows. It reloads the open page only while its window is focused. In the background it asks for the container list at most every 30 seconds.
 - **Works with your engine**: Podman, Docker (including Docker Desktop, Colima, OrbStack and Rancher Desktop in moby mode) and nerdctl (including Finch, Lima and Rancher Desktop in containerd mode).
 - **Free and open source** under the MIT license.
 
@@ -85,27 +85,30 @@ You can run Docker Engine (`sudo apt install docker.io`), Podman or nerdctl insi
 
 ### Containers
 
-- Start, stop, restart, rename and remove. View logs (follow and search, with a match count), open a shell (bash or sh), inspect, or run a new container from an image.
+- Start, stop, restart, pause, resume, rename and remove. Each container offers only what its state allows.
+- **Run** a new container from an image, with a name, ports, environment, volumes, network, restart policy and command. When the engine refuses it, the form comes back with what you typed and the reason.
+- **Logs**: follow, search with highlighted matches, timestamps, and up to 5000 lines. Also open a shell (bash or sh) or inspect the container.
+- A label marks what needs attention: **Unhealthy** (from the health check), **Paused** and **Restarting**.
 - Compose projects and pods are grouped and can be collapsed. Tender remembers which groups you collapsed.
 - **All / Running / Stopped / Failed** filters with counts. The search also matches published ports.
 - Stopped containers show their exit code, in red only for real failures (not 0, and not 137/143 from a normal stop).
-- Click a published TCP port to open `http://localhost:<port>` in your browser.
-- **Bulk select**: tick several containers, then start, stop or remove them together.
+- Click a published TCP port to open it in your browser, on `localhost` or on the remote host you are connected to.
+- **Bulk select**: tick several containers, then start, stop, resume or remove them together.
 - **Live resource use**: CPU, memory, PIDs, network and disk I/O per container, per group, and as totals.
 
 ### Images, volumes, networks, pods and machines
 
-- List, create, pull, remove and inspect images, volumes and networks.
+- List, create, pull, remove and inspect images, volumes and networks. A pull shows its progress and can be cancelled.
 - Volumes show their size and how many containers use them.
 - **Pods** and **Machines** (start, stop, create, delete) appear when the engine is Podman.
 
 ### Safe removal with Undo
 
-Removing a container, image, volume or network hides it at once and shows **Undo** for 6 seconds. Only then is it really removed. Removing a container also removes its anonymous volumes. Named volumes are kept. The prune buttons always ask first.
+Removing a container, image, volume or network hides it at once and shows **Undo** for 6 seconds. Only then is it really removed. Removing a container also removes its anonymous volumes. Named volumes are kept. The clean-up buttons always ask first.
 
 ### System page
 
-Engine and VM details, CPU and memory meters with history, disk usage, and clean-up buttons.
+Engine and VM details, CPU and memory meters with history, and disk usage. Clean-up buttons remove stopped containers, unused images, networks and volumes, and the build cache, and tell you how much space that freed.
 
 ### Connections
 
@@ -113,9 +116,9 @@ Pick a Docker context or Podman connection in Settings. Tender sends every comma
 
 ### Comfort
 
-- **Tray icon** (Windows and macOS): closing the window hides Tender to the tray. From the tray menu you can open it again, stop every running container, or quit. The tooltip shows how many containers are running.
+- **Tray icon** (Windows and macOS): closing the window hides Tender to the tray. From the tray menu you can open it again, stop every running container, or quit. The tooltip shows how many containers are running. With an engine inside WSL that number stays as it was while Tender is hidden, because asking could start a distro you shut down.
 - **Start at sign-in**: an optional switch in Settings, off by default.
-- **Keyboard**: <kbd>Ctrl</kbd>+<kbd>F</kbd> (<kbd>⌘</kbd>+<kbd>F</kbd> on macOS) jumps to the search. <kbd>Esc</kbd> closes the dialog on top or clears the selection.
+- **Keyboard**: <kbd>Ctrl</kbd>+<kbd>F</kbd> (<kbd>⌘</kbd>+<kbd>F</kbd> on macOS) jumps to the search. <kbd>F5</kbd> or <kbd>Ctrl</kbd>+<kbd>R</kbd> (<kbd>⌘</kbd>+<kbd>R</kbd>) reloads the page. <kbd>Esc</kbd> closes the dialog or window on top, or clears the selection. <kbd>Tab</kbd> moves between the buttons and shows where you are.
 - **Themes**: System (follows the OS), dark and light. Interface size and refresh interval are adjustable.
 - **Update check** on launch for Tender and your CLI, which you can turn off in Settings. When a new Tender is out, its Update button downloads it, installs it and restarts Tender. This works for the Windows installer and the macOS app. The portable zip gets a link to the release instead.
 
@@ -134,7 +137,7 @@ Tender has no telemetry, no account and no analytics. It only:
 
 - runs your container CLI on your computer (or in WSL), exactly as you would in a terminal.
 - once per launch, if the update check is on, asks the GitHub API for the latest release of Tender (`rdenis96/tender`) and of your CLI (`containers/podman`, `moby/moby` or `containerd/nerdctl`). This uses `curl` over HTTPS only. A new Tender is downloaded from its GitHub release only when you click Update. Turn the check off in Settings to make Tender fully offline.
-- opens links in your browser only when you click them: published ports on `localhost` and GitHub release pages.
+- opens links in your browser only when you click them: published ports and GitHub release pages.
 
 ## Where Tender keeps its files
 

@@ -1,6 +1,7 @@
 # The `system df -v` block (text report, volume section only) is NOT captured: it is built from the format in Podman's
 # source (no JSON for `df -v` until the unreleased 5.9), so check it against a real 5.8 when one is at hand.
 # Captured from Podman 5.8.10 for Windows (podman-machine-default on WSL) on 2026-12-19. stdout only, as the app reads it.
+# `volume prune` and `system connection ls` are not captured either: 5.8 has no -a for the first (6.0 does).
 > --version
 podman version 5.8.10
 > ps -a --format json
@@ -581,4 +582,19 @@ demo-tender-vol  1           1.05MB
 2026-12-19T20:42:59.541959000+02:00 hello
 2026-12-19T20:42:59.542783000+02:00 oops
 > rm -f -v missing
-
+!> volume prune -a -f
+Error: unknown shorthand flag: 'a' in -a
+See 'podman volume prune --help'
+> volume prune -f
+demo-tender-vol
+> system connection ls --format json
+[
+    {
+        "Name": "podman-machine-default",
+        "URI": "ssh://user@127.0.0.1:53942/run/user/1000/podman/podman.sock",
+        "Identity": "C:\\Users\\demo\\.local\\share\\containers\\podman\\machine\\machine",
+        "IsMachine": true,
+        "Default": true,
+        "ReadWrite": true
+    }
+]
