@@ -61,6 +61,19 @@ impl Palette {
     pub fn load(&self, frac: f64) -> Color32 { if frac > 0.9 { self.danger } else if frac > 0.7 { self.warn } else { self.accent } }
 }
 
+/// Gives the title bar our theme while the window is still hidden. eframe creates the window in the OS theme and sends ours
+/// just after showing it, too soon for Windows to repaint: a light bar stayed above a dark page until the focus changed.
+#[cfg(windows)]
+pub fn set_title_bar(window: &impl raw_window_handle::HasWindowHandle, pref: egui::ThemePreference) {
+    #[link(name = "dwmapi")]
+    unsafe extern "system" { fn DwmSetWindowAttribute(window: isize, attribute: u32, value: *const i32, size: u32) -> i32; }
+    let dark = match pref { egui::ThemePreference::System => return, egui::ThemePreference::Dark => 1, egui::ThemePreference::Light => 0 };
+    if let Ok(raw_window_handle::RawWindowHandle::Win32(w)) = window.window_handle().map(|h| h.as_raw()) {
+        // DWMWA_USE_IMMERSIVE_DARK_MODE (20). Where Windows does not know it, the bar stays as it was.
+        unsafe { DwmSetWindowAttribute(w.hwnd.get(), 20, &dark, 4) };
+    }
+}
+
 /// System follows the OS and eframe keeps it current (winit's ThemeChanged event). Both the dark and the light
 /// style get the custom look, so a switch at runtime needs nothing more.
 pub fn apply_theme(ctx: &egui::Context, pref: egui::ThemePreference) {
