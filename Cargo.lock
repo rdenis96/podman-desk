@@ -2447,6 +2447,7 @@ name = "tender"
 version = "0.8.0"
 dependencies = [
  "eframe",
+ "raw-window-handle",
  "serde_json",
  "tray-icon",
  "winresource",

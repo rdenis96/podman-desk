@@ -402,6 +402,8 @@ impl App {
         i18n::set(&cfg.lang);
         fonts::install(&cc.egui_ctx);
         apply_theme(&cc.egui_ctx, cfg.theme);
+        #[cfg(windows)]
+        theme::set_title_bar(cc, cfg.theme);
         cc.egui_ctx.set_zoom_factor(cfg.zoom);
         let (tx, rx) = channel();
         let (tray_tx, tray_rx) = channel();
